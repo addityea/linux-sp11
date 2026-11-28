@@ -85,6 +85,14 @@ struct dwc3_qcom {
 	struct icc_path		*icc_path_apps;
 
 	enum usb_role		current_role;
+
+	/*
+	 * Serialises the role-switch QSCRATCH update with clock gating. A role
+	 * change while the glue is suspended is applied when it resumes.
+	 */
+	struct mutex		vbus_lock;
+	bool			vbus_override_pending;
+	bool			vbus_override;
 };
 
 #define to_dwc3_qcom(d) container_of((d), struct dwc3_qcom, dwc)
@@ -343,6 +351,7 @@ static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup)
 	if (qcom->is_suspended)
 		return 0;
 
+	mutex_lock(&qcom->vbus_lock);
 	for (i = 0; i < qcom->num_ports; i++) {
 		val = readl(qcom->qscratch_base + pwr_evnt_irq_stat_reg[i]);
 		if (!(val & PWR_EVNT_LPM_IN_L2_MASK))
@@ -365,6 +374,7 @@ static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup)
 	}
 
 	qcom->is_suspended = true;
+	mutex_unlock(&qcom->vbus_lock);
 
 	return 0;
 }
@@ -380,13 +390,21 @@ static int dwc3_qcom_resume(struct dwc3_qcom *qcom, bool wakeup)
 	if (dwc3_qcom_is_host(qcom) && wakeup)
 		dwc3_qcom_disable_interrupts(qcom);
 
+	mutex_lock(&qcom->vbus_lock);
 	ret = clk_bulk_prepare_enable(qcom->num_clocks, qcom->clks);
-	if (ret < 0)
+	if (ret < 0) {
+		mutex_unlock(&qcom->vbus_lock);
 		return ret;
+	}
 
 	ret = dwc3_qcom_interconnect_enable(qcom);
 	if (ret)
 		dev_warn(qcom->dev, "failed to enable interconnect: %d\n", ret);
+
+	if (qcom->vbus_override_pending) {
+		dwc3_qcom_vbus_override_enable(qcom, qcom->vbus_override);
+		qcom->vbus_override_pending = false;
+	}
 
 	/* Clear existing events from PHY related to L2 in/out */
 	for (i = 0; i < qcom->num_ports; i++) {
@@ -396,6 +414,7 @@ static int dwc3_qcom_resume(struct dwc3_qcom *qcom, bool wakeup)
 	}
 
 	qcom->is_suspended = false;
+	mutex_unlock(&qcom->vbus_lock);
 
 	return 0;
 }
@@ -570,10 +589,20 @@ static void dwc3_qcom_set_role_notifier(struct dwc3 *dwc, enum usb_role next_rol
 		return;
 	}
 
-	if (qcom->current_role == USB_ROLE_DEVICE)
-		dwc3_qcom_vbus_override_enable(qcom, false);
-	else if (qcom->current_role != USB_ROLE_DEVICE)
-		dwc3_qcom_vbus_override_enable(qcom, true);
+	/*
+	 * System suspend gates the clocks of a runtime-active glue, so the
+	 * runtime reference above does not make QSCRATCH accessible. The Type-C
+	 * stack still switches roles meanwhile (cable removal during sleep):
+	 * defer the override to resume rather than stall on unclocked registers.
+	 */
+	mutex_lock(&qcom->vbus_lock);
+	if (qcom->is_suspended) {
+		qcom->vbus_override = qcom->current_role != USB_ROLE_DEVICE;
+		qcom->vbus_override_pending = true;
+	} else {
+		dwc3_qcom_vbus_override_enable(qcom, qcom->current_role != USB_ROLE_DEVICE);
+	}
+	mutex_unlock(&qcom->vbus_lock);
 
 	pm_runtime_mark_last_busy(qcom->dev);
 	pm_runtime_put_sync(qcom->dev);
@@ -623,6 +652,7 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	qcom->dev = &pdev->dev;
+	mutex_init(&qcom->vbus_lock);
 
 	qcom->resets = devm_reset_control_array_get_optional_exclusive(dev);
 	if (IS_ERR(qcom->resets)) {
