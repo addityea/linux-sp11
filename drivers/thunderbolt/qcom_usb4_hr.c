@@ -487,6 +487,20 @@ MODULE_PARM_DESC(usbap_allow,
 		 "allow the deadly raw usbap_config RMW experiment");
 
 /*
+ * 2026-11-28 arch1-21: phy_init() on the USB4 sub-PHY pins the QMP combo
+ * PHY to QMPPHY_MODE_USB4 for as long as the router holds it. The provider
+ * then refuses every dock-time phy_init on that port (-EBUSY gates in
+ * phy-qcom-qmp-combo.c) and only releases the mode through mux events,
+ * which never reach Linux on this connector. Default: leave the PHY with
+ * the normal USB/DP consumers so plain USB-C docks keep data + DP alt.
+ * Set phy_hold=1 only for USB4-tunnel experiments.
+ */
+static bool uc_phy_hold;
+module_param_named(phy_hold, uc_phy_hold, bool, 0444);
+MODULE_PARM_DESC(phy_hold,
+		 "take over the QMP USB4 sub-PHY during activation (breaks dock USB/DP)");
+
+/*
  * 2026-11-14 REA evidence (evidence/rea-usb4-20261114.md, QcUsb4Filter8380
  * full-corpus decompile): there is NO host-side firmware loading for this
  * router. The router boots autonomously from its own storage; the host only
@@ -1209,20 +1223,25 @@ static int qcom_usb4_hr_activate(struct qcom_usb4_hr *hr,
 		}
 	}
 
-	/* [sp11 arch1-20] The vendor PHY_COMPOSITE step uses the USB4
-	 * sub-PHY (qmp phy exposes PHY_SUBMODE_USB4 for the router),
-	 * not TBT3. */
-	dev_info(dev, "hr-act: step3 setting PHY mode USB4\n");
-	ret = phy_set_mode_ext(hr->usb4_phy, PHY_MODE_TBT, PHY_SUBMODE_USB4);
-	if (ret)
-		goto err_release;
-	dev_info(dev, "hr-act: step3a phy_set_mode_ext done\n");
+	/* [sp11 arch1-20/21] The vendor PHY_COMPOSITE step uses the USB4
+	 * sub-PHY (qmp phy exposes PHY_SUBMODE_USB4 for the router), not
+	 * TBT3. Gated by phy_hold: holding the PHY locks dock USB/DP on
+	 * this port until a mux-event fallback that never arrives. */
+	if (uc_phy_hold) {
+		dev_info(dev, "hr-act: step3 setting PHY mode USB4\n");
+		ret = phy_set_mode_ext(hr->usb4_phy, PHY_MODE_TBT, PHY_SUBMODE_USB4);
+		if (ret)
+			goto err_release;
+		dev_info(dev, "hr-act: step3a phy_set_mode_ext done\n");
 
-	ret = phy_init(hr->usb4_phy);
-	if (ret)
-		goto err_release;
-	hr->phy_initialized = true;
-	dev_info(dev, "hr-act: step4 phy_init done\n");
+		ret = phy_init(hr->usb4_phy);
+		if (ret)
+			goto err_release;
+		hr->phy_initialized = true;
+		dev_info(dev, "hr-act: step4 phy_init done\n");
+	} else {
+		dev_info(dev, "hr-act: step3/4 PHY left to USB/DP consumers (phy_hold=0)\n");
+	}
 
 	if (!(readl(hr->regs[6] + 0x1000) & BIT(0))) {
 		dev_info(dev, "hr-act: step4b UC firmware load (MCU bring-up)\n");
