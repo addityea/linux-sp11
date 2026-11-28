@@ -32,6 +32,17 @@
 #define ALTMODE_PAN_EN		0x10
 #define ALTMODE_PAN_ACK		0x11
 
+/*
+ * PAN_EN argument contract, per the Qualcomm Windows firmware interface:
+ * bits 0-2 are UsbcPinAssignmentVersion (1 = "V2"), bits 3-6 are the
+ * environment (1 = installed OS, 2 = WinPE). Microsoft's Surface laptop 8
+ * series sends (1 | (1 << 3)) and states that "with the legacy argument 0
+ * the firmware never reports the tunneling mux state, so USB4 is never
+ * negotiated". Keep the V1 value 0 available for older firmware.
+ */
+#define ALTMODE_PAN_EN_V1_ARG	0
+#define ALTMODE_PAN_EN_V2_ARG	(1 | (1 << 3))
+
 struct usbc_write_req {
 	struct pmic_glink_hdr   hdr;
 	__le32 cmd;
@@ -548,7 +559,8 @@ static void pmic_glink_altmode_enable_worker(struct work_struct *work)
 	struct pmic_glink_altmode *altmode = work_to_altmode(work);
 	int ret;
 
-	ret = pmic_glink_altmode_request(altmode, ALTMODE_PAN_EN, 0);
+	ret = pmic_glink_altmode_request(altmode, ALTMODE_PAN_EN,
+					 ALTMODE_PAN_EN_V2_ARG);
 	if (ret)
 		dev_err(altmode->dev, "failed to request altmode notifications: %d\n", ret);
 }
