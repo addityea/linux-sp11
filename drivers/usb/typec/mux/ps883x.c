@@ -14,6 +14,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/pm.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/usb/pd.h>
@@ -81,6 +82,12 @@ struct ps883x_retimer {
 	enum typec_orientation orientation;
 	bool in_reset;
 	bool disable_usb4;
+
+	/* Last configuration written to the connection-status registers */
+	unsigned int cfg0;
+	unsigned int cfg1;
+	unsigned int cfg2;
+	bool cfg_valid;
 };
 
 static bool ps883x_should_disable_usb4(void)
@@ -194,6 +201,7 @@ static int ps883x_configure(struct ps883x_retimer *retimer, int cfg0,
 
 	if (reset) {
 		ps883x_reset(retimer);
+		retimer->cfg_valid = false;
 
 		return 0;
 	} else if (retimer->in_reset) {
@@ -226,6 +234,11 @@ static int ps883x_configure(struct ps883x_retimer *retimer, int cfg0,
 		dev_err(dev, "failed to write conn_status_2: %d\n", ret);
 		return ret;
 	}
+
+	retimer->cfg0 = cfg0;
+	retimer->cfg1 = cfg1;
+	retimer->cfg2 = cfg2;
+	retimer->cfg_valid = true;
 
 	/*
 	 * The retimer needs time after the connection-status registers are
@@ -345,6 +358,13 @@ static int ps883x_sw_set(struct typec_switch_dev *sw,
 		if (retimer->in_reset)
 			return 0;
 
+		if (retimer->cfg_valid) {
+			if (orientation == TYPEC_ORIENTATION_REVERSE)
+				retimer->cfg0 |= CONN_STATUS_0_ORIENTATION_REVERSED;
+			else
+				retimer->cfg0 &= ~CONN_STATUS_0_ORIENTATION_REVERSED;
+		}
+
 		ret = regmap_assign_bits(retimer->regmap, REG_USB_PORT_CONN_STATUS_0,
 					 CONN_STATUS_0_ORIENTATION_REVERSED,
 					 orientation == TYPEC_ORIENTATION_REVERSE);
@@ -375,6 +395,39 @@ static int ps883x_retimer_set(struct typec_retimer *rtmr,
 
 	return typec_mux_set(retimer->typec_mux, &mux_state);
 }
+
+/*
+ * During suspend preparation the firmware can re-report the cable state after
+ * the i2c bus hosting this chip has already runtime-suspended, so the
+ * orientation write is rejected with -EACCES and the retimer keeps a stale
+ * mux configuration through sleep. That kills the SuperSpeed path to a
+ * connected dock: USB3 devices disconnect on resume and DP Alt Mode is never
+ * re-established until the cable is physically replugged. The system-sleep
+ * resume callback runs after the i2c host has resumed, so replay the cached
+ * configuration there.
+ */
+static int ps883x_retimer_resume(struct device *dev)
+{
+	struct i2c_client *client = to_i2c_client(dev);
+	struct ps883x_retimer *retimer = i2c_get_clientdata(client);
+	int ret;
+
+	mutex_lock(&retimer->lock);
+
+	if (retimer->cfg_valid && !retimer->in_reset) {
+		ret = ps883x_configure(retimer, retimer->cfg0,
+				       retimer->cfg1, retimer->cfg2, false);
+		if (ret)
+			dev_err(dev, "failed to restore config after resume: %d\n",
+				ret);
+	}
+
+	mutex_unlock(&retimer->lock);
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(ps883x_retimer_pm, NULL, ps883x_retimer_resume);
 
 static int ps883x_get_vregs(struct ps883x_retimer *retimer)
 {
@@ -581,6 +634,7 @@ static struct i2c_driver ps883x_retimer_driver = {
 	.driver = {
 		.name = "ps883x_retimer",
 		.of_match_table = ps883x_retimer_of_table,
+		.pm = pm_sleep_ptr(&ps883x_retimer_pm),
 	},
 	.probe		= ps883x_retimer_probe,
 	.remove		= ps883x_retimer_remove,
