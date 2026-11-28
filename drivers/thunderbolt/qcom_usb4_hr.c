@@ -87,7 +87,7 @@ struct qcom_usb4_hr_reg {
 static const struct qcom_usb4_hr_reg qcom_usb4_hr_regs[] = {
 	{ "router", 0x20ac },
 	{ "router_config", 0x1c },
-	{ "tmu_config", 0 },
+	{ "tmu_config", 0xdc },
 	{ "port_group", 0x68 },
 	{ "sideband", 0x40 },
 	{ "uc_ram", 56 * SZ_1K },
@@ -97,8 +97,8 @@ static const struct qcom_usb4_hr_reg qcom_usb4_hr_regs[] = {
 	{ "nhi", SZ_256K },
 	{ "cfg", 0 },
 	{ "debug", 0 },
-	{ "usbap_config", 0x18 },
-	{ "pcieap_config", 0 },
+	{ "usbap_config", 0x1c },
+	{ "pcieap_config", 0x14 },
 	{ "dpap0_aux", 0 },
 	{ "dpap0_config", 0 },
 	{ "dpap1_aux", 0 },
@@ -952,6 +952,161 @@ static int qcom_usb4_hr_domain_power_cycle(struct qcom_usb4_hr *hr,
 	return 0;
 }
 
+/*
+ * [sp11 arch1-20] Vendor cold-start ops, ported from the Glymur (SM8650
+ * derivative) preserved bring-up table onto X1E80100. The vendor table
+ * interleaves GCC branch/mux handling and router register pulses around
+ * the MCU upload. Its offsets were relative to the flat router aperture
+ * at 0x15600000 and map onto this device's DT reg windows:
+ *   0x1200c  -> sideband,  0x80c8/0x8144/0x8148 -> tmu_config,
+ *   0xd000   -> port_group, 0x81000/0x81004/0x81018 -> usbap_config,
+ *   0x82010  -> pcieap_config.
+ * The GCC block is walked with direct MMIO (same approach as the domain
+ * cycle above): these are one-shot bring-up steps, not clock policy. The
+ * RX mux fields match the clock core's phy-mux encoding exactly
+ * (GENMASK(1,0), PHY=0, TCXO=2), so the detour stays framework-coherent.
+ * Not ported (no X1E counterpart in any public source): the port "ctrl"
+ * bit the vendor pulses around 0x81018 (0x600c0 on Glymur), the GPIO
+ * pad-state ops (no pd pinctrl state on this board), and the TCSR route
+ * bit (Glymur TCSR layout differs; the port-0 clkref is already consumed
+ * through the QMP PHY clock list).
+ */
+
+#define X1E_USB4_SYS_BR		0x9f054
+#define X1E_USB4_PIPE_BR	0x9f0a4
+#define X1E_USB4_RX0_MUX	0x9f0ac
+#define X1E_USB4_RX1_MUX	0x9f0bc
+
+#define X1E_USB4_RX_MUX_MASK	GENMASK(1, 0)
+#define X1E_USB4_RX_MUX_PHY	0
+#define X1E_USB4_RX_MUX_TCXO	2
+#define X1E_USB4_BR_HALT	BIT(0)
+#define X1E_USB4_BR_HWCG	BIT(1)
+#define X1E_USB4_BR_FORCE_MEM	BIT(14)
+
+static void qcom_usb4_hr_rx_select(void __iomem *gcc, u32 reg, u32 sel)
+{
+	u32 val = readl(gcc + reg);
+
+	writel((val & ~X1E_USB4_RX_MUX_MASK) | sel, gcc + reg);
+}
+
+static void qcom_usb4_hr_coldstart_pre(struct qcom_usb4_hr *hr,
+				       struct device *dev)
+{
+	void __iomem *gcc;
+	unsigned int i;
+	u32 val;
+	int ret;
+
+	gcc = ioremap(0x00100000, 0xb0000);
+	if (!gcc) {
+		dev_warn(dev, "hr-cold: GCC remap failed, skipping cold-start ops\n");
+		return;
+	}
+
+	dev_info(dev, "hr-cold: pre sys=%#x pipe=%#x rx0=%#x rx1=%#x gdscr=%#x\n",
+		 readl(gcc + X1E_USB4_SYS_BR), readl(gcc + X1E_USB4_PIPE_BR),
+		 readl(gcc + X1E_USB4_RX0_MUX), readl(gcc + X1E_USB4_RX1_MUX),
+		 readl(gcc + 0x9f004));
+
+	/* Vendor runs the reset pulse with the RX muxes on TCXO. The
+	 * clock core believes phy_rx{0,1} are enabled (mux=PHY): we put
+	 * the muxes back to PHY below before anything samples them. */
+	qcom_usb4_hr_rx_select(gcc, X1E_USB4_RX0_MUX, X1E_USB4_RX_MUX_TCXO);
+	qcom_usb4_hr_rx_select(gcc, X1E_USB4_RX1_MUX, X1E_USB4_RX_MUX_TCXO);
+
+	ret = reset_control_bulk_assert(ARRAY_SIZE(hr->resets), hr->resets);
+	if (ret)
+		dev_warn(dev, "hr-cold: bulk assert failed (%d)\n", ret);
+	udelay(1);	/* vendor ASSERT_STALL */
+	ret = reset_control_bulk_deassert(ARRAY_SIZE(hr->resets), hr->resets);
+	if (ret)
+		dev_warn(dev, "hr-cold: bulk deassert failed (%d)\n", ret);
+	udelay(100);	/* vendor ASSERT_SETTLE */
+
+	/* CLOCK_READY: the sys branch must leave halt; vendor warns only. */
+	if (readl_poll_timeout(gcc + X1E_USB4_SYS_BR, val,
+			       !(val & X1E_USB4_BR_HALT), 10, 5000))
+		dev_warn(dev, "hr-cold: sys branch still in halt (%#x)\n", val);
+
+	qcom_usb4_hr_rx_select(gcc, X1E_USB4_RX0_MUX, X1E_USB4_RX_MUX_PHY);
+	qcom_usb4_hr_rx_select(gcc, X1E_USB4_RX1_MUX, X1E_USB4_RX_MUX_PHY);
+
+	/* ROUTER_1200C_CLEAR: clear sideband BIT(31) until it sticks. */
+	for (i = 0; i < 10; i++) {
+		val = readl(hr->regs[4] + 0xc);	/* 0x1200c */
+		if (!(val & BIT(31)))
+			break;
+		writel(val & ~BIT(31), hr->regs[4] + 0xc);
+		udelay(10);
+	}
+	dev_info(dev, "hr-cold: 0x1200c=%#x rx0=%#x rx1=%#x\n",
+		 readl(hr->regs[4] + 0xc),
+		 readl(gcc + X1E_USB4_RX0_MUX), readl(gcc + X1E_USB4_RX1_MUX));
+
+	/* ROUTER_81000_SET / 81018_SET / 81000_CLEAR with the vendor
+	 * control stalls (1000us assert + 100us settle around each).
+	 * The Glymur ctrl-bit3 pulses that bracket 81018 have no X1E
+	 * counterpart and are skipped (see header comment). */
+	writel(readl(hr->regs[11]) | BIT(0), hr->regs[11]);	/* 0x81000 */
+	usleep_range(1000, 1100);
+	usleep_range(100, 200);
+	writel(readl(hr->regs[11] + 0x18) | BIT(0), hr->regs[11] + 0x18); /* 0x81018 */
+	usleep_range(1000, 1100);
+	usleep_range(100, 200);
+	writel(readl(hr->regs[11]) & ~BIT(0), hr->regs[11]);
+	dev_info(dev, "hr-cold: 0x81000=%#x 0x81018=%#x after pulses\n",
+		 readl(hr->regs[11]), readl(hr->regs[11] + 0x18));
+
+	iounmap(gcc);
+}
+
+static void qcom_usb4_hr_coldstart_post(struct qcom_usb4_hr *hr,
+					struct device *dev)
+{
+	void __iomem *tmu = hr->regs[2];
+	void __iomem *usbap = hr->regs[11];
+	void __iomem *gcc;
+	u32 val;
+
+	gcc = ioremap(0x00100000, 0xb0000);
+	if (!gcc) {
+		dev_warn(dev, "hr-cold: GCC remap failed, skipping post ops\n");
+		return;
+	}
+
+	/* SYS_MEMORY_FORCE + PIPE_HWCG_OFF */
+	writel(readl(gcc + X1E_USB4_SYS_BR) | X1E_USB4_BR_FORCE_MEM,
+	       gcc + X1E_USB4_SYS_BR);
+	writel(readl(gcc + X1E_USB4_PIPE_BR) & ~X1E_USB4_BR_HWCG,
+	       gcc + X1E_USB4_PIPE_BR);
+
+	/* ROUTER_81004_SET */
+	writel(readl(usbap + 0x4) | BIT(0), usbap + 0x4);
+
+	/* Timer pair at 0x80c8: high half -> 0x00040000, low half -> 0 */
+	val = readl(tmu + 0x58);
+	writel((val & ~0xffff0000u) | 0x00040000u, tmu + 0x58);
+	writel(readl(tmu + 0x58) & ~0xffffu, tmu + 0x58);
+	writel(4000, tmu + 0xd4);	/* 0x8144 */
+	writel(250000, tmu + 0xd8);	/* 0x8148 */
+
+	/* Adapter bits 21-23 cleared at port_group 0xd000 */
+	writel(readl(hr->regs[3]) & ~GENMASK(23, 21), hr->regs[3]);
+
+	/* PCIe policy enable: router 0x82010 mask 0xc -> 0xc */
+	writel(readl(hr->regs[12] + 0x10) | 0xc, hr->regs[12] + 0x10);
+
+	dev_info(dev, "hr-cold: post sys=%#x pipe=%#x 0x81004=%#x 0x80c8=%#x 0x8144=%#x 0x8148=%#x 0xd000=%#x 0x82010=%#x\n",
+		 readl(gcc + X1E_USB4_SYS_BR), readl(gcc + X1E_USB4_PIPE_BR),
+		 readl(usbap + 0x4), readl(tmu + 0x58), readl(tmu + 0xd4),
+		 readl(tmu + 0xd8), readl(hr->regs[3]),
+		 readl(hr->regs[12] + 0x10));
+
+	iounmap(gcc);
+}
+
 static int qcom_usb4_hr_activate(struct qcom_usb4_hr *hr,
 					struct platform_device *pdev, bool force)
 {
@@ -1012,6 +1167,10 @@ static int qcom_usb4_hr_activate(struct qcom_usb4_hr *hr,
 	hr->resets_deasserted = true;
 	dev_info(dev, "hr-act: step2 resets deasserted\n");
 
+	/* [sp11 arch1-20] Vendor cold-start ops before the PHY engages:
+	 * RX mux detour, reset pulse, sideband clear, router pulses. */
+	qcom_usb4_hr_coldstart_pre(hr, dev);
+
 	/*
 	 * [sp11] If the UC is not executing, cycle the router power domain
 	 * now, before the PHY is engaged, while this GDSC provably has no
@@ -1050,8 +1209,11 @@ static int qcom_usb4_hr_activate(struct qcom_usb4_hr *hr,
 		}
 	}
 
-	dev_info(dev, "hr-act: step3 setting PHY mode TBT3\n");
-	ret = phy_set_mode_ext(hr->usb4_phy, PHY_MODE_TBT, PHY_SUBMODE_TBT3);
+	/* [sp11 arch1-20] The vendor PHY_COMPOSITE step uses the USB4
+	 * sub-PHY (qmp phy exposes PHY_SUBMODE_USB4 for the router),
+	 * not TBT3. */
+	dev_info(dev, "hr-act: step3 setting PHY mode USB4\n");
+	ret = phy_set_mode_ext(hr->usb4_phy, PHY_MODE_TBT, PHY_SUBMODE_USB4);
 	if (ret)
 		goto err_release;
 	dev_info(dev, "hr-act: step3a phy_set_mode_ext done\n");
@@ -1074,6 +1236,11 @@ static int qcom_usb4_hr_activate(struct qcom_usb4_hr *hr,
 	if (ret)
 		goto err_release;
 	dev_info(dev, "hr-act: step5 UC bringup done\n");
+
+	/* [sp11 arch1-20] Remaining vendor ops after MCU bring-up:
+	 * sys mem force, pipe hwcg off, 81004, timers, adapter bits,
+	 * PCIe policy. */
+	qcom_usb4_hr_coldstart_post(hr, dev);
 
 	dev_info(dev, "hr-act: step6 calling nhi_probe\n");
 	ret = nhi_probe(&hr->nhi);
