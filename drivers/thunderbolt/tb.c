@@ -3170,6 +3170,26 @@ static void tb_free_unplugged_xdomains(struct tb_switch *sw)
 	}
 }
 
+/*
+ * Is a USB3 downstream adapter enabled anywhere below @sw? Tunnel discovery
+ * disables such an adapter also when it cannot follow the whole path (for
+ * example when a device router lost its configuration in sleep), and it
+ * must not be re-enabled before its USB3 link has gone down.
+ */
+static bool tb_switch_usb3_enabled(struct tb_switch *sw)
+{
+	struct tb_port *port;
+
+	tb_switch_for_each_port(sw, port) {
+		if (tb_port_is_usb3_down(port) && tb_usb3_port_is_enabled(port))
+			return true;
+		if (tb_port_has_remote(port) &&
+		    tb_switch_usb3_enabled(port->remote->sw))
+			return true;
+	}
+	return false;
+}
+
 static int tb_resume_noirq(struct tb *tb)
 {
 	struct tb_cm *tcm = tb_priv(tb);
@@ -3192,6 +3212,10 @@ static int tb_resume_noirq(struct tb *tb)
 	tb_free_unplugged_xdomains(tb->root_switch);
 	tb_restore_children(tb->root_switch);
 
+	/* Discovery below tears down any enabled USB3 adapter */
+	if (tb_switch_usb3_enabled(tb->root_switch))
+		usb3_delay = 500;
+
 	/*
 	 * If we get here from suspend to disk the boot firmware or the
 	 * restore kernel might have created tunnels of its own. Since
@@ -3200,8 +3224,6 @@ static int tb_resume_noirq(struct tb *tb)
 	 */
 	tb_switch_discover_tunnels(tb->root_switch, &tunnels, false);
 	list_for_each_entry_safe_reverse(tunnel, n, &tunnels, list) {
-		if (tb_tunnel_is_usb3(tunnel))
-			usb3_delay = 500;
 		tb_tunnel_deactivate(tunnel);
 		tb_tunnel_put(tunnel);
 	}
