@@ -11,10 +11,13 @@
 #include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/iopoll.h>
+#include <linux/moduleparam.h>
+#include <linux/of.h>
 #include <linux/phy/phy.h>
 #include <linux/phy/phy-dp.h>
 #include <linux/pm_opp.h>
 #include <linux/rational.h>
+#include <linux/spinlock.h>
 #include <linux/string_choices.h>
 
 #include <drm/display/drm_dp_helper.h>
@@ -30,6 +33,19 @@
 
 #define POLLING_SLEEP_US			1000
 #define POLLING_TIMEOUT_US			10000
+
+/* Glymur: Windows selects bit 0 = 0 for tunneled link clocks, 1 for native. */
+#define REG_DP_USB4_CLK_SEL		0x0f8
+#define DP_USB4_CLK_SEL_NATIVE		BIT(0)
+
+/* Windows clears this before training and sets it after USB4 clock sync. */
+#define REG_DP_USB4_POST_TRAIN		0x072c
+#define DP_USB4_POST_TRAIN_ENABLE	BIT(0)
+
+/* Second SST TU bank programmed by the Windows Glymur startup path. */
+#define REG_DP_TU_BANK2			0x07e0
+#define REG_DP_VALID_BOUNDARY_BANK2	0x07e4
+#define REG_DP_VALID_BOUNDARY_2_BANK2	0x07e8
 
 #define DP_KHZ_TO_HZ 1000
 #define IDLE_PATTERN_COMPLETION_TIMEOUT_JIFFIES	(30 * HZ / 1000) /* 30 ms */
@@ -70,6 +86,9 @@
 
 #define DP_CTRL_INTR_READY_FOR_VIDEO     BIT(0)
 #define DP_CTRL_INTR_IDLE_PATTERN_SENT  BIT(3)
+
+/* USB4 producer mode observed in the pinned Windows display driver. */
+#define DP_USB4_MAINLINK_MODE_MASK (BIT(3) | BIT(4) | BIT(5) | BIT(30))
 
 #define MR_LINK_TRAINING1  0x8
 #define MR_LINK_SYMBOL_ERM 0x80
@@ -130,9 +149,27 @@ struct msm_dp_ctrl_private {
 	struct clk_bulk_data *link_clks;
 
 	struct clk *pixel_clk;
+	/* USB4 DisplayPort tunneling: link clock branch feeding the router's DP IN adapter. */
+	struct clk *dpin_clk;
+	struct clk *usb4_link_clk;
+	bool usb4_link_clk_on;
+	bool dpin_clk_on;
+	bool usb4_clk_sel_saved;
+	u32 usb4_clk_sel_native;
+	bool usb4_reset_held;
+	bool usb4_mainlink_saved;
+	u32 usb4_mainlink_original;
+	u32 usb4_scrambler_reset_original;
+	bool usb4_post_train_saved;
+	u32 usb4_post_train_original;
+	bool usb4_tu_bank2_saved;
+	u32 usb4_tu_bank2_original;
+	u32 usb4_boundary_bank2_original;
+	u32 usb4_boundary2_bank2_original;
 
 	union phy_configure_opts phy_opts;
 
+	spinlock_t link_irq_lock;
 	struct completion idle_comp;
 	struct completion psr_op_comp;
 	struct completion video_comp;
@@ -242,16 +279,32 @@ static u32 msm_dp_ctrl_get_aux_interrupt(struct msm_dp_ctrl_private *ctrl)
 
 }
 
+/* Serialize the ISR acknowledgment with link-clock interrupt ownership. */
+static void msm_dp_ctrl_link_irq_mask(struct msm_dp_ctrl_private *ctrl,
+				     u32 mask, bool clear)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&ctrl->link_irq_lock, flags);
+	msm_dp_write_ahb(ctrl, REG_DP_INTR_STATUS2,
+			 mask | (clear ? DP_INTERRUPT_STATUS2_ACK : 0));
+	spin_unlock_irqrestore(&ctrl->link_irq_lock, flags);
+}
+
 static u32 msm_dp_ctrl_get_interrupt(struct msm_dp_ctrl_private *ctrl)
 {
-	u32 intr, intr_ack;
+	unsigned long flags;
+	u32 intr, intr_ack, mask;
 
+	spin_lock_irqsave(&ctrl->link_irq_lock, flags);
 	intr = msm_dp_read_ahb(ctrl, REG_DP_INTR_STATUS2);
+	mask = intr & DP_INTERRUPT_STATUS2_MASK;
 	intr &= ~DP_INTERRUPT_STATUS2_MASK;
 	intr_ack = (intr & DP_INTERRUPT_STATUS2)
 			<< DP_INTERRUPT_STATUS_ACK_SHIFT;
-	msm_dp_write_ahb(ctrl, REG_DP_INTR_STATUS2,
-		     intr_ack | DP_INTERRUPT_STATUS2_MASK);
+	/* An in-flight ISR must not re-enable a clock-stopped link. */
+	msm_dp_write_ahb(ctrl, REG_DP_INTR_STATUS2, intr_ack | mask);
+	spin_unlock_irqrestore(&ctrl->link_irq_lock, flags);
 
 	return intr;
 }
@@ -263,8 +316,9 @@ void msm_dp_ctrl_enable_irq(struct msm_dp_ctrl *msm_dp_ctrl)
 
 	msm_dp_write_ahb(ctrl, REG_DP_INTR_STATUS,
 			DP_INTERRUPT_STATUS1_MASK);
-	msm_dp_write_ahb(ctrl, REG_DP_INTR_STATUS2,
-			DP_INTERRUPT_STATUS2_MASK);
+	msm_dp_ctrl_link_irq_mask(ctrl,
+		msm_dp_aux_usb4_attached(ctrl->aux) && !ctrl->link_clks_on ?
+		0 : DP_INTERRUPT_STATUS2_MASK, false);
 }
 
 void msm_dp_ctrl_disable_irq(struct msm_dp_ctrl *msm_dp_ctrl)
@@ -273,7 +327,7 @@ void msm_dp_ctrl_disable_irq(struct msm_dp_ctrl *msm_dp_ctrl)
 		container_of(msm_dp_ctrl, struct msm_dp_ctrl_private, msm_dp_ctrl);
 
 	msm_dp_write_ahb(ctrl, REG_DP_INTR_STATUS, 0x00);
-	msm_dp_write_ahb(ctrl, REG_DP_INTR_STATUS2, 0x00);
+	msm_dp_ctrl_link_irq_mask(ctrl, 0, false);
 }
 
 static u32 msm_dp_ctrl_get_psr_interrupt(struct msm_dp_ctrl_private *ctrl)
@@ -376,11 +430,31 @@ static bool msm_dp_ctrl_mainlink_ready(struct msm_dp_ctrl_private *ctrl)
 	return true;
 }
 
+/* USB4 reports idle in MAINLINK_READY; it does not raise the native IRQ. */
+#define DP_MAINLINK_READY_FOR_IDLE BIT(1)
+
 void msm_dp_ctrl_push_idle(struct msm_dp_ctrl *msm_dp_ctrl)
 {
 	struct msm_dp_ctrl_private *ctrl;
 
 	ctrl = container_of(msm_dp_ctrl, struct msm_dp_ctrl_private, msm_dp_ctrl);
+
+	if (msm_dp_aux_usb4_attached(ctrl->aux)) {
+		u32 ready;
+		int ret;
+
+		/* The tunneled producer requires a fresh state request. */
+		msm_dp_write_link(ctrl, REG_DP_STATE_CTRL, 0);
+		msm_dp_write_link(ctrl, REG_DP_STATE_CTRL, DP_STATE_CTRL_PUSH_IDLE);
+		ret = readl_poll_timeout(ctrl->link_base + REG_DP_MAINLINK_READY,
+				ready, ready & DP_MAINLINK_READY_FOR_IDLE,
+				100, 30000);
+		if (ret)
+			dev_warn(ctrl->dev, "USB4 idle status timed out: ready=%#x\n", ready);
+		else
+			dev_dbg(ctrl->dev, "USB4 idle status confirmed: ready=%#x\n", ready);
+		return;
+	}
 
 	reinit_completion(&ctrl->idle_comp);
 	msm_dp_write_link(ctrl, REG_DP_STATE_CTRL, DP_STATE_CTRL_PUSH_IDLE);
@@ -410,8 +484,12 @@ static void msm_dp_ctrl_config_ctrl_streams(struct msm_dp_ctrl_private *ctrl,
 	if (msm_dp_panel->msm_dp_mode.out_fmt_is_yuv_420)
 		config |= DP_CONFIGURATION_CTRL_RGB_YUV; /* YUV420 */
 
-	tbd = msm_dp_link_get_test_bits_depth(ctrl->link,
-					      msm_dp_panel->msm_dp_mode.bpp);
+	/* the DSC encoders hand the controller a byte stream: signal 8 bpc */
+	if (msm_dp_panel->msm_dp_mode.dsc_en)
+		tbd = DP_TEST_BIT_DEPTH_8 >> DP_TEST_BIT_DEPTH_SHIFT;
+	else
+		tbd = msm_dp_link_get_test_bits_depth(ctrl->link,
+						      msm_dp_panel->msm_dp_mode.bpp);
 
 	config |= tbd << DP_CONFIGURATION_CTRL_BPC_SHIFT;
 
@@ -454,6 +532,98 @@ static void msm_dp_ctrl_config_ctrl_link(struct msm_dp_ctrl_private *ctrl,
 	msm_dp_write_link(ctrl, REG_DP_CONFIGURATION_CTRL, config);
 }
 
+static void msm_dp_ctrl_fec_config(struct msm_dp_ctrl_private *ctrl, bool enable)
+{
+	u32 mainlink_ctrl;
+
+	mainlink_ctrl = msm_dp_read_link(ctrl, REG_DP_MAINLINK_CTRL);
+
+	if (enable && msm_dp_aux_usb4_attached(ctrl->aux)) {
+		/* Pinned Windows 0x1d59b0, w2=1 branch: LINK+0x73c..758.
+		 * Preserve the stream's other mainlink/configuration fields.
+		 */
+		msm_dp_write_link(ctrl, 0x73c, 0x0100fefd);
+		msm_dp_write_link(ctrl, 0x740, 0x55555555);
+		msm_dp_write_link(ctrl, 0x744, 0x55555555);
+		msm_dp_write_link(ctrl, 0x748, 0x55555555);
+		msm_dp_write_link(ctrl, 0x74c, 0xffffff55);
+		msm_dp_write_link(ctrl, 0x750, 0xffffffff);
+		msm_dp_write_link(ctrl, 0x754, 0xffffffff);
+		msm_dp_write_link(ctrl, 0x758, 0x009cffff);
+		msm_dp_write_link(ctrl, REG_DP_CONFIGURATION_CTRL,
+			msm_dp_read_link(ctrl, REG_DP_CONFIGURATION_CTRL) | BIT(16));
+		mainlink_ctrl &= ~DP_MAINLINK_CTRL_FEC_SEQ_MODE;
+		mainlink_ctrl |= DP_MAINLINK_CTRL_FEC_EN;
+	} else if (enable)
+		mainlink_ctrl |= DP_MAINLINK_CTRL_FEC_EN |
+				 DP_MAINLINK_CTRL_FEC_SEQ_MODE |
+				 DP_MAINLINK_FLUSH_MODE_SDE_PERIPH_UPDATE |
+				 DP_MAINLINK_FB_BOUNDARY_SEL;
+	else
+		mainlink_ctrl &= ~DP_MAINLINK_CTRL_FEC_EN;
+
+	msm_dp_write_link(ctrl, REG_DP_MAINLINK_CTRL, mainlink_ctrl);
+	if (msm_dp_aux_usb4_attached(ctrl->aux))
+		dev_dbg(ctrl->dev, "USB4 FEC symbols: enable=%d mainlink=%#x config=%#x first=%#x last=%#x\n",
+			enable, msm_dp_read_link(ctrl, REG_DP_MAINLINK_CTRL),
+			msm_dp_read_link(ctrl, REG_DP_CONFIGURATION_CTRL),
+			msm_dp_read_link(ctrl, 0x73c), msm_dp_read_link(ctrl, 0x758));
+	/* make sure the mainlink configuration is updated with the FEC sequence */
+	wmb();
+}
+
+/*
+ * Start forward error correction once the link carries video. The FEC
+ * sequence can collide with blanking-start symbols, so the controller may
+ * need more than one attempt before the sink reports FEC decoding.
+ */
+static int msm_dp_ctrl_fec_start(struct msm_dp_ctrl_private *ctrl)
+{
+	int i, ret;
+	u8 fec_sts;
+
+	for (i = 0; i < 3; i++) {
+		msm_dp_ctrl_fec_config(ctrl, true);
+
+		/* wait for the controller to start the FEC sequence */
+		usleep_range(900, 1000);
+
+		ret = drm_dp_dpcd_read_byte(ctrl->aux, DP_FEC_STATUS, &fec_sts);
+		if (ret) {
+			DRM_ERROR("failed to read sink FEC status: %d\n", ret);
+			goto disable_fec;
+		}
+		if (fec_sts & DP_FEC_DECODE_EN_DETECTED) {
+			if (msm_dp_aux_usb4_attached(ctrl->aux))
+				dev_dbg(ctrl->dev, "USB4 FEC decode detected: attempt=%d status=%#x\n",
+					i + 1, fec_sts);
+			drm_dbg_dp(ctrl->drm_dev, "fec attempts %d status 0x%02x\n",
+				   i + 1, fec_sts);
+			return 0;
+		}
+	}
+
+	DRM_ERROR("sink did not detect FEC after %d attempts\n", i);
+	ret = -ETIMEDOUT;
+disable_fec:
+	msm_dp_ctrl_fec_config(ctrl, false);
+	return ret;
+}
+
+static int msm_dp_ctrl_sink_dsc_enable(struct msm_dp_ctrl_private *ctrl, bool enable)
+{
+	int rc;
+
+	rc = drm_dp_dpcd_write_byte(ctrl->aux, DP_DSC_ENABLE,
+				    enable ? DP_DECOMPRESSION_EN : 0);
+	if (rc)
+		DRM_ERROR("failed to %s sink DSC: %d\n", str_enable_disable(enable), rc);
+	else
+		drm_dbg_dp(ctrl->drm_dev, "sink dsc %s\n", str_enabled_disabled(enable));
+
+	return rc;
+}
+
 static void msm_dp_ctrl_lane_mapping(struct msm_dp_ctrl_private *ctrl)
 {
 	u32 *lane_map = ctrl->link->lane_map;
@@ -474,8 +644,11 @@ static void msm_dp_ctrl_config_misc1_misc0(struct msm_dp_ctrl_private *ctrl,
 {
 	u32 colorimetry_cfg, test_bits_depth, misc_val;
 
-	test_bits_depth = msm_dp_link_get_test_bits_depth(ctrl->link,
-							  msm_dp_panel->msm_dp_mode.bpp);
+	if (msm_dp_panel->msm_dp_mode.dsc_en)
+		test_bits_depth = DP_TEST_BIT_DEPTH_8 >> DP_TEST_BIT_DEPTH_SHIFT;
+	else
+		test_bits_depth = msm_dp_link_get_test_bits_depth(ctrl->link,
+								  msm_dp_panel->msm_dp_mode.bpp);
 	/* A video test request must not override the HDR quantization range. */
 	colorimetry_cfg = state->hdr_enabled ? DP_MISC0_COLORIMERY_CFG_LEGACY_RGB :
 		msm_dp_link_get_colorimetry_config(ctrl->link);
@@ -1298,13 +1471,56 @@ static void msm_dp_ctrl_calc_tu_parameters(struct msm_dp_ctrl_private *ctrl,
 	in.nlanes = ctrl->link->link_params.num_lanes;
 	in.bpp = panel->msm_dp_mode.bpp;
 	in.pixel_enc = panel->msm_dp_mode.out_fmt_is_yuv_420 ? 420 : 444;
-	in.dsc_en = 0;
 	in.async_en = 0;
-	in.fec_en = 0;
-	in.num_of_dsc_slices = 0;
-	in.compress_ratio = 100;
+	if (panel->msm_dp_mode.dsc_en) {
+		in.dsc_en = 1;
+		in.fec_en = 1;
+		in.num_of_dsc_slices = panel->msm_dp_mode.dsc_params.slice_per_pkt;
+		in.compress_ratio = panel->msm_dp_mode.dsc_params.compress_ratio;
+	} else {
+		in.dsc_en = 0;
+		in.fec_en = 0;
+		in.num_of_dsc_slices = 0;
+		in.compress_ratio = 100;
+	}
 
 	_dp_ctrl_calc_tu(ctrl, &in, tu_table);
+}
+
+/* Current TU calculation disables FEC and DSC, so both banks use it. */
+static void msm_dp_ctrl_usb4_tu_bank2(struct msm_dp_ctrl_private *ctrl,
+				   u32 tu, u32 boundary, u32 boundary2)
+{
+	if (!msm_dp_aux_usb4_attached(ctrl->aux))
+		return;
+
+	if (!ctrl->usb4_tu_bank2_saved) {
+		ctrl->usb4_tu_bank2_original =
+			msm_dp_read_link(ctrl, REG_DP_TU_BANK2);
+		ctrl->usb4_boundary_bank2_original =
+			msm_dp_read_link(ctrl, REG_DP_VALID_BOUNDARY_BANK2);
+		ctrl->usb4_boundary2_bank2_original =
+			msm_dp_read_link(ctrl, REG_DP_VALID_BOUNDARY_2_BANK2);
+		ctrl->usb4_tu_bank2_saved = true;
+	}
+	msm_dp_write_link(ctrl, REG_DP_VALID_BOUNDARY_BANK2, boundary);
+	msm_dp_write_link(ctrl, REG_DP_VALID_BOUNDARY_2_BANK2, boundary2);
+	msm_dp_write_link(ctrl, REG_DP_TU_BANK2, tu);
+}
+
+static void msm_dp_ctrl_usb4_tu_bank2_restore(struct msm_dp_ctrl_private *ctrl)
+{
+	if (!ctrl->usb4_tu_bank2_saved)
+		return;
+
+	/* Caller has disabled the main link, but still owns the link clocks. */
+	msm_dp_write_link(ctrl, REG_DP_VALID_BOUNDARY_BANK2,
+			  ctrl->usb4_boundary_bank2_original);
+	msm_dp_write_link(ctrl, REG_DP_VALID_BOUNDARY_2_BANK2,
+			  ctrl->usb4_boundary2_bank2_original);
+	msm_dp_write_link(ctrl, REG_DP_TU_BANK2,
+			  ctrl->usb4_tu_bank2_original);
+	ctrl->usb4_tu_bank2_saved = false;
 }
 
 static void msm_dp_ctrl_setup_tr_unit(struct msm_dp_ctrl_private *ctrl,
@@ -1334,11 +1550,23 @@ static void msm_dp_ctrl_setup_tr_unit(struct msm_dp_ctrl_private *ctrl,
 	msm_dp_write_link(ctrl, REG_DP_VALID_BOUNDARY, valid_boundary);
 	msm_dp_write_link(ctrl, REG_DP_TU, msm_dp_tu);
 	msm_dp_write_link(ctrl, REG_DP_VALID_BOUNDARY_2, valid_boundary2);
+	msm_dp_ctrl_usb4_tu_bank2(ctrl, msm_dp_tu, valid_boundary, valid_boundary2);
 }
 
 static int msm_dp_ctrl_wait4video_ready(struct msm_dp_ctrl_private *ctrl)
 {
 	int ret = 0;
+
+	if (msm_dp_aux_usb4_attached(ctrl->aux)) {
+		u32 ready;
+
+		/* Poll hardware readiness on the USB4 path, as Windows does. */
+		ret = readl_poll_timeout(ctrl->link_base + REG_DP_MAINLINK_READY,
+				ready, ready & DP_MAINLINK_READY_FOR_VIDEO, 100, 21000);
+		dev_dbg(ctrl->dev, "USB4 video readiness polled: ret %d ready %#x\n",
+			ret, ready);
+		return ret;
+	}
 
 	if (!wait_for_completion_timeout(&ctrl->video_comp,
 				WAIT_FOR_VIDEO_READY_TIMEOUT_JIFFIES)) {
@@ -1584,6 +1812,10 @@ static void msm_dp_ctrl_clear_training_pattern(struct msm_dp_ctrl_private *ctrl,
 {
 	int delay_us;
 
+	/* The tunneled receiver is trained by DP OUT, not native AUX writes. */
+	if (msm_dp_aux_usb4_attached(ctrl->aux))
+		return;
+
 	msm_dp_ctrl_train_pattern_set(ctrl, DP_TRAINING_PATTERN_DISABLE, dp_phy);
 
 	delay_us = drm_dp_read_channel_eq_delay(ctrl->aux,
@@ -1671,6 +1903,117 @@ static int msm_dp_ctrl_link_train_1_2(struct msm_dp_ctrl_private *ctrl,
 	return 0;
 }
 
+/* Callers own the link clocks during USB4 stream startup. */
+static void msm_dp_ctrl_usb4_state_log(struct msm_dp_ctrl_private *ctrl,
+				     const char *phase)
+{
+	dev_dbg(ctrl->dev, "USB4 %s: state %#x ready %#x\n", phase,
+		msm_dp_read_link(ctrl, REG_DP_STATE_CTRL),
+		msm_dp_read_link(ctrl, REG_DP_MAINLINK_READY));
+}
+
+static void msm_dp_ctrl_usb4_state_clear(struct msm_dp_ctrl_private *ctrl,
+				       const char *phase)
+{
+	u32 state = msm_dp_read_link(ctrl, REG_DP_STATE_CTRL);
+	u32 ready = msm_dp_read_link(ctrl, REG_DP_MAINLINK_READY);
+
+	msm_dp_write_link(ctrl, REG_DP_STATE_CTRL, 0);
+	dev_dbg(ctrl->dev, "USB4 %s: state %#x -> %#x ready %#x -> %#x\n",
+		phase, state, msm_dp_read_link(ctrl, REG_DP_STATE_CTRL),
+		ready, msm_dp_read_link(ctrl, REG_DP_MAINLINK_READY));
+}
+
+/* Hold the producer in reset while the USB4 receiver trains and synchronizes. */
+static void msm_dp_ctrl_usb4_reset(struct msm_dp_ctrl_private *ctrl, bool hold)
+{
+	u32 value;
+
+	if (ctrl->usb4_reset_held == hold)
+		return;
+
+	value = msm_dp_read_ahb(ctrl, REG_DP_SW_RESET);
+	if (hold)
+		value |= DP_SW_RESET;
+	else
+		value &= ~DP_SW_RESET;
+	msm_dp_write_ahb(ctrl, REG_DP_SW_RESET, value);
+	ctrl->usb4_reset_held = hold;
+	if (!hold)
+		usleep_range(10000, 11000);
+}
+
+/* Configure only while mainlink is disabled and the producer reset is held. */
+static void msm_dp_ctrl_usb4_mainlink_config(struct msm_dp_ctrl_private *ctrl)
+{
+	u32 value = msm_dp_read_link(ctrl, REG_DP_MAINLINK_CTRL);
+
+	if (!ctrl->usb4_mainlink_saved) {
+		ctrl->usb4_mainlink_original = value & DP_USB4_MAINLINK_MODE_MASK;
+		ctrl->usb4_scrambler_reset_original = msm_dp_read_link(ctrl,
+				REG_DP_HBR2_COMPLIANCE_SCRAMBLER_RESET);
+		ctrl->usb4_mainlink_saved = true;
+	}
+	value |= DP_USB4_MAINLINK_MODE_MASK;
+	msm_dp_write_link(ctrl, REG_DP_MAINLINK_CTRL, value);
+	/* Match the normal Windows producer setup, not a compliance pattern. */
+	msm_dp_write_link(ctrl, REG_DP_HBR2_COMPLIANCE_SCRAMBLER_RESET, 0);
+}
+
+static void msm_dp_ctrl_usb4_mainlink_restore(struct msm_dp_ctrl_private *ctrl)
+{
+	u32 value;
+
+	if (!ctrl->usb4_mainlink_saved)
+		return;
+
+	/* The caller still owns link clocks; do not change mode on an active link. */
+	msm_dp_ctrl_mainlink_disable(ctrl);
+	value = msm_dp_read_link(ctrl, REG_DP_MAINLINK_CTRL);
+	value &= ~DP_USB4_MAINLINK_MODE_MASK;
+	value |= ctrl->usb4_mainlink_original;
+	msm_dp_write_link(ctrl, REG_DP_MAINLINK_CTRL, value);
+	msm_dp_write_link(ctrl, REG_DP_HBR2_COMPLIANCE_SCRAMBLER_RESET,
+			  ctrl->usb4_scrambler_reset_original);
+	ctrl->usb4_mainlink_saved = false;
+}
+
+static void msm_dp_ctrl_usb4_mainlink_start(struct msm_dp_ctrl_private *ctrl)
+{
+	u32 value = msm_dp_read_link(ctrl, REG_DP_MAINLINK_CTRL);
+
+	/* Do not pulse main-link reset after the router synchronized its clock. */
+	value |= DP_MAINLINK_CTRL_ENABLE | DP_MAINLINK_FB_BOUNDARY_SEL;
+	msm_dp_write_link(ctrl, REG_DP_MAINLINK_CTRL, value);
+}
+
+static void msm_dp_ctrl_usb4_post_train(struct msm_dp_ctrl_private *ctrl, bool on)
+{
+	u32 value = msm_dp_read_link(ctrl, REG_DP_USB4_POST_TRAIN);
+
+	if (!ctrl->usb4_post_train_saved) {
+		ctrl->usb4_post_train_original = value & DP_USB4_POST_TRAIN_ENABLE;
+		ctrl->usb4_post_train_saved = true;
+	}
+	value &= ~DP_USB4_POST_TRAIN_ENABLE;
+	if (on)
+		value |= DP_USB4_POST_TRAIN_ENABLE;
+	msm_dp_write_link(ctrl, REG_DP_USB4_POST_TRAIN, value);
+}
+
+static void msm_dp_ctrl_usb4_post_train_restore(struct msm_dp_ctrl_private *ctrl)
+{
+	u32 value;
+
+	if (!ctrl->usb4_post_train_saved)
+		return;
+	value = msm_dp_read_link(ctrl, REG_DP_USB4_POST_TRAIN);
+	value &= ~DP_USB4_POST_TRAIN_ENABLE;
+	value |= ctrl->usb4_post_train_original;
+	msm_dp_write_link(ctrl, REG_DP_USB4_POST_TRAIN, value);
+	ctrl->usb4_post_train_saved = false;
+}
+
 static int msm_dp_ctrl_link_train(struct msm_dp_ctrl_private *ctrl,
 			struct msm_dp_panel *panel,
 			int *training_step)
@@ -1685,11 +2028,55 @@ static int msm_dp_ctrl_link_train(struct msm_dp_ctrl_private *ctrl,
 	msm_dp_ctrl_config_ctrl_link(ctrl, panel);
 	msm_dp_ctrl_config_ctrl_streams(ctrl, panel, false);
 
+	if (msm_dp_aux_usb4_attached(ctrl->aux)) {
+		msm_dp_ctrl_usb4_state_clear(ctrl, "pre-train");
+		msm_dp_ctrl_usb4_mainlink_config(ctrl);
+		msm_dp_ctrl_usb4_post_train(ctrl, false);
+
+		/* Autonomous USB4 training bypasses the native FEC setup below.
+		 * Without a verified callback, leave uncompressed tests alone and
+		 * reject compressed streams before starting receiver training.
+		 */
+		if (panel->msm_dp_mode.dsc_en ||
+		    (panel->fec_capable && msm_dp_aux_usb4_fec_supported(ctrl->aux))) {
+			msm_dp_ctrl_fec_config(ctrl, false);
+			ret = msm_dp_aux_usb4_set_fec_ready(ctrl->aux,
+							    panel->msm_dp_mode.dsc_en);
+			if (ret) {
+				msm_dp_ctrl_usb4_reset(ctrl, false);
+				return ret;
+			}
+		}
+
+		ret = msm_dp_aux_usb4_train_link(ctrl->aux,
+				ctrl->link->link_params.rate,
+				ctrl->link->link_params.num_lanes);
+		msm_dp_ctrl_usb4_reset(ctrl, false);
+		if (!ret) {
+			msm_dp_ctrl_usb4_post_train(ctrl, true);
+			msm_dp_ctrl_usb4_mainlink_start(ctrl);
+		}
+		return ret;
+	}
+
 	link_info.num_lanes = ctrl->link->link_params.num_lanes;
 	link_info.rate = ctrl->link->link_params.rate;
 	link_info.capabilities = DP_LINK_CAP_ENHANCED_FRAMING;
 
 	msm_dp_aux_link_configure(ctrl->aux, &link_info);
+
+	/*
+	 * A compressed stream runs with forward error correction: tell the
+	 * sink to expect it after training, and keep the FEC sequence off
+	 * while the training patterns are sent.
+	 */
+	msm_dp_ctrl_fec_config(ctrl, false);
+	if (panel->fec_capable) {
+		ret = drm_dp_dpcd_write_byte(ctrl->aux, DP_FEC_CONFIGURATION,
+					     panel->msm_dp_mode.dsc_en ? DP_FEC_READY : 0);
+		if (ret)
+			return ret;
+	}
 
 	if (drm_dp_max_downspread(dpcd))
 		encoding[0] |= DP_SPREAD_AMP_0_5;
@@ -1735,6 +2122,12 @@ static int msm_dp_ctrl_setup_main_link(struct msm_dp_ctrl_private *ctrl,
 			int *training_step)
 {
 	int ret = 0;
+
+	if (msm_dp_aux_usb4_attached(ctrl->aux)) {
+		msm_dp_ctrl_mainlink_disable(ctrl);
+		msm_dp_ctrl_usb4_reset(ctrl, true);
+		return msm_dp_ctrl_link_train(ctrl, panel, training_step);
+	}
 
 	msm_dp_ctrl_mainlink_enable(ctrl);
 
@@ -1796,6 +2189,59 @@ void msm_dp_ctrl_core_clk_disable(struct msm_dp_ctrl *msm_dp_ctrl)
 		   str_on_off(ctrl->core_clks_on));
 }
 
+static void msm_dp_ctrl_usb4_clk_sel_restore(struct msm_dp_ctrl_private *ctrl)
+{
+	u32 value;
+
+	if (!ctrl->usb4_clk_sel_saved)
+		return;
+
+	value = msm_dp_read_ahb(ctrl, REG_DP_USB4_CLK_SEL);
+	value = (value & ~DP_USB4_CLK_SEL_NATIVE) | ctrl->usb4_clk_sel_native;
+	msm_dp_write_ahb(ctrl, REG_DP_USB4_CLK_SEL, value);
+	ctrl->usb4_clk_sel_saved = false;
+}
+
+static int msm_dp_ctrl_usb4_dpin_set_rate(struct msm_dp_ctrl_private *ctrl)
+{
+	unsigned long link_rate = (unsigned long)ctrl->link->link_params.rate * 1000;
+	unsigned long dpin_rate;
+	unsigned int div;
+	int ret;
+
+	/* DP-IN consumes wider symbols at HBR2/HBR3. Keep the PHY rate intact. */
+	switch (ctrl->link->link_params.rate) {
+	case 162000:
+	case 270000:
+		div = 1;
+		break;
+	case 540000:
+		div = 2;
+		break;
+	case 810000:
+		div = 4;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	dpin_rate = link_rate / div;
+	if (clk_get_rate(ctrl->link_clks[0].clk) != link_rate)
+		return -EINVAL;
+
+	ret = clk_set_rate(ctrl->dpin_clk, dpin_rate);
+	if (ret)
+		return ret;
+
+	if (clk_get_rate(ctrl->dpin_clk) != dpin_rate ||
+	    clk_get_rate(ctrl->link_clks[0].clk) != link_rate)
+		return -ERANGE;
+
+	dev_dbg(ctrl->dev, "USB4 DP-IN clock %lu Hz, link %lu Hz, divisor %u\n",
+		dpin_rate, link_rate, div);
+	return 0;
+}
+
 static int msm_dp_ctrl_link_clk_enable(struct msm_dp_ctrl *msm_dp_ctrl)
 {
 	struct msm_dp_ctrl_private *ctrl;
@@ -1811,14 +2257,54 @@ static int msm_dp_ctrl_link_clk_enable(struct msm_dp_ctrl *msm_dp_ctrl)
 	if (!ctrl->core_clks_on) {
 		drm_dbg_dp(ctrl->drm_dev, "Enable core clks before link clks\n");
 
-		msm_dp_ctrl_core_clk_enable(msm_dp_ctrl);
+		ret = msm_dp_ctrl_core_clk_enable(msm_dp_ctrl);
+		if (ret)
+			return ret;
+	}
+
+	if (msm_dp_aux_usb4_attached(ctrl->aux)) {
+		u32 value;
+
+		msm_dp_ctrl_link_irq_mask(ctrl, 0, false);
+		value = msm_dp_read_ahb(ctrl, REG_DP_USB4_CLK_SEL);
+
+		ctrl->usb4_clk_sel_native = value & DP_USB4_CLK_SEL_NATIVE;
+		ctrl->usb4_clk_sel_saved = true;
+		msm_dp_write_ahb(ctrl, REG_DP_USB4_CLK_SEL,
+				 value & ~DP_USB4_CLK_SEL_NATIVE);
+		dev_dbg(ctrl->dev, "USB4 clock select: %#x -> %#x\n", value,
+			msm_dp_read_ahb(ctrl, REG_DP_USB4_CLK_SEL));
 	}
 
 	ret = clk_bulk_prepare_enable(ctrl->num_link_clks, ctrl->link_clks);
 	if (ret)
-		return ret;
+		goto err_sel;
+
+	if (msm_dp_aux_usb4_attached(ctrl->aux)) {
+		if (!ctrl->dpin_clk || !ctrl->usb4_link_clk) {
+			ret = -ENODEV;
+			goto err_link;
+		}
+		ret = msm_dp_ctrl_usb4_dpin_set_rate(ctrl);
+		if (ret)
+			goto err_link;
+		ret = clk_prepare_enable(ctrl->usb4_link_clk);
+		if (ret)
+			goto err_link;
+		ctrl->usb4_link_clk_on = true;
+		ret = clk_prepare_enable(ctrl->dpin_clk);
+		if (ret)
+			goto err_usb4_link;
+		ctrl->dpin_clk_on = true;
+	}
 
 	ctrl->link_clks_on = true;
+
+	/*
+	 * Drain stale link status only while its clocks are running. Also
+	 * restore native IRQs when returning from a USB4 attachment.
+	 */
+	msm_dp_ctrl_link_irq_mask(ctrl, DP_INTERRUPT_STATUS2_MASK, true);
 
 	drm_dbg_dp(ctrl->drm_dev, "enable link clocks\n");
 	drm_dbg_dp(ctrl->drm_dev, "stream_clks:%s link_clks:%s core_clks:%s\n",
@@ -1827,6 +2313,15 @@ static int msm_dp_ctrl_link_clk_enable(struct msm_dp_ctrl *msm_dp_ctrl)
 		   str_on_off(ctrl->core_clks_on));
 
 	return 0;
+
+err_usb4_link:
+	clk_disable_unprepare(ctrl->usb4_link_clk);
+	ctrl->usb4_link_clk_on = false;
+err_link:
+	clk_bulk_disable_unprepare(ctrl->num_link_clks, ctrl->link_clks);
+err_sel:
+	msm_dp_ctrl_usb4_clk_sel_restore(ctrl);
+	return ret;
 }
 
 static void msm_dp_ctrl_link_clk_disable(struct msm_dp_ctrl *msm_dp_ctrl)
@@ -1838,8 +2333,32 @@ static void msm_dp_ctrl_link_clk_disable(struct msm_dp_ctrl *msm_dp_ctrl)
 	if (!ctrl->link_clks_on)
 		return;
 
+	/*
+	 * Restoring native framing can latch video/idle status. Mask it before
+	 * stopping link clocks, while the ISR can still acknowledge it.
+	 */
+	if (msm_dp_aux_usb4_attached(ctrl->aux))
+		msm_dp_ctrl_link_irq_mask(ctrl, 0, false);
+
+	msm_dp_ctrl_usb4_reset(ctrl, false);
+	msm_dp_ctrl_usb4_mainlink_restore(ctrl);
+	msm_dp_ctrl_usb4_tu_bank2_restore(ctrl);
+	msm_dp_ctrl_usb4_post_train_restore(ctrl);
+
+	if (ctrl->dpin_clk_on) {
+		msm_dp_aux_usb4_unconfigure_link(ctrl->aux);
+		clk_disable_unprepare(ctrl->dpin_clk);
+		ctrl->dpin_clk_on = false;
+	}
+
+	if (ctrl->usb4_link_clk_on) {
+		clk_disable_unprepare(ctrl->usb4_link_clk);
+		ctrl->usb4_link_clk_on = false;
+	}
+
 	clk_bulk_disable_unprepare(ctrl->num_link_clks, ctrl->link_clks);
 
+	msm_dp_ctrl_usb4_clk_sel_restore(ctrl);
 	ctrl->link_clks_on = false;
 
 	drm_dbg_dp(ctrl->drm_dev, "disabled link clocks\n");
@@ -1869,7 +2388,7 @@ static int msm_dp_ctrl_phy_power_off(struct msm_dp_ctrl_private *ctrl)
 static int msm_dp_ctrl_enable_mainlink_clocks(struct msm_dp_ctrl_private *ctrl,
 					      struct msm_dp_panel *panel)
 {
-	int ret = 0;
+	int ret;
 	struct phy *phy = ctrl->phy;
 	const u8 *dpcd = panel->dpcd;
 
@@ -1902,6 +2421,22 @@ static int msm_dp_ctrl_enable_mainlink_clocks(struct msm_dp_ctrl_private *ctrl,
 	if (ret) {
 		DRM_ERROR("Unable to start link clocks. ret=%d\n", ret);
 		msm_dp_ctrl_phy_power_off(ctrl);
+		dev_pm_opp_set_rate(ctrl->dev, 0);
+		return ret;
+	}
+
+	if (msm_dp_aux_usb4_attached(ctrl->aux)) {
+		msm_dp_ctrl_mainlink_disable(ctrl);
+		msm_dp_ctrl_usb4_reset(ctrl, true);
+		ret = msm_dp_aux_usb4_configure_link(ctrl->aux,
+				ctrl->link->link_params.rate,
+				ctrl->link->link_params.num_lanes);
+		if (ret) {
+			msm_dp_ctrl_link_clk_disable(&ctrl->msm_dp_ctrl);
+			msm_dp_ctrl_phy_power_off(ctrl);
+			dev_pm_opp_set_rate(ctrl->dev, 0);
+			return ret;
+		}
 	}
 
 	drm_dbg_dp(ctrl->drm_dev, "link rate=%d\n", ctrl->link->link_params.rate);
@@ -2054,8 +2589,12 @@ void msm_dp_ctrl_phy_exit(struct msm_dp_ctrl *msm_dp_ctrl)
 	ctrl = container_of(msm_dp_ctrl, struct msm_dp_ctrl_private, msm_dp_ctrl);
 	phy = ctrl->phy;
 
+	dev_dbg(ctrl->dev, "DP PHY exit: reset enter core=%d link=%d dpin=%d\n",
+		ctrl->core_clks_on, ctrl->link_clks_on, ctrl->dpin_clk_on);
 	msm_dp_ctrl_phy_reset(ctrl);
+	dev_dbg(ctrl->dev, "DP PHY exit: reset returned, phy_exit enter\n");
 	phy_exit(phy);
+	dev_dbg(ctrl->dev, "DP PHY exit: phy_exit returned\n");
 }
 
 static int msm_dp_ctrl_reinitialize_mainlink(struct msm_dp_ctrl_private *ctrl,
@@ -2098,9 +2637,11 @@ static int msm_dp_ctrl_deinitialize_mainlink(struct msm_dp_ctrl_private *ctrl,
 
 	phy = ctrl->phy;
 
-	/* Reinitializing the link may already have disabled its clocks. */
-	if (ctrl->link_clks_on)
-		msm_dp_ctrl_mainlink_disable(ctrl);
+	/* Reinitialization may have failed after disabling clocks and PHY. */
+	if (!ctrl->link_clks_on)
+		return 0;
+
+	msm_dp_ctrl_mainlink_disable(ctrl);
 
 	msm_dp_ctrl_reset(&ctrl->msm_dp_ctrl, panel);
 
@@ -2516,6 +3057,11 @@ int msm_dp_ctrl_on_link(struct msm_dp_ctrl *msm_dp_ctrl,
 			break;
 		}
 
+		if (msm_dp_aux_usb4_attached(ctrl->aux)) {
+			/* Native voltage/rate retries do not own the tunneled receiver. */
+			break;
+		}
+
 		if (!msm_dp_aux_is_link_connected(ctrl->aux))
 			break;
 
@@ -2719,6 +3265,8 @@ int msm_dp_ctrl_on_stream(struct msm_dp_ctrl *msm_dp_ctrl, struct msm_dp_panel *
 
 	if (msm_dp_ctrl->wide_bus_en || panel->msm_dp_mode.out_fmt_is_yuv_420)
 		pixel_rate >>= 1;
+	if (panel->msm_dp_mode.dsc_en && panel->msm_dp_mode.dsc_params.pclk_factor == 4)
+		pixel_rate >>= 1;
 
 	drm_dbg_dp(ctrl->drm_dev, "pixel_rate=%lu\n", pixel_rate);
 
@@ -2743,19 +3291,41 @@ int msm_dp_ctrl_on_stream(struct msm_dp_ctrl *msm_dp_ctrl, struct msm_dp_panel *
 		pixel_rate_orig,
 		panel->msm_dp_mode.out_fmt_is_yuv_420);
 
-	msm_dp_panel_clear_dsc_dto(panel);
+	msm_dp_panel_dsc_config(panel, true);
 
 	msm_dp_ctrl_setup_tr_unit(ctrl, panel);
 
+	if (msm_dp_aux_usb4_attached(ctrl->aux))
+		msm_dp_ctrl_usb4_state_clear(ctrl, "pre-video");
 	msm_dp_write_link(ctrl, REG_DP_STATE_CTRL, DP_STATE_CTRL_SEND_VIDEO);
+	if (msm_dp_aux_usb4_attached(ctrl->aux))
+		msm_dp_ctrl_usb4_state_log(ctrl, "send-video");
 
 	ret = msm_dp_ctrl_wait4video_ready(ctrl);
-	if (ret)
+	if (ret) {
+		if (msm_dp_aux_usb4_attached(ctrl->aux))
+			msm_dp_ctrl_usb4_state_log(ctrl, "video-timeout");
 		return ret;
+	}
 
 	mainlink_ready = msm_dp_ctrl_mainlink_ready(ctrl);
+	if (msm_dp_aux_usb4_attached(ctrl->aux))
+		dev_dbg(ctrl->dev, "USB4 video readiness confirmed, mainlink ready %d\n",
+			mainlink_ready);
 	drm_dbg_dp(ctrl->drm_dev,
 		"mainlink %s\n", mainlink_ready ? "READY" : "NOT READY");
+
+	/* FEC follows link training, then the sink starts decompressing */
+	if (panel->msm_dp_mode.dsc_en) {
+		ret = msm_dp_ctrl_fec_start(ctrl);
+		if (ret)
+			return ret;
+		ret = msm_dp_ctrl_sink_dsc_enable(ctrl, true);
+		if (ret) {
+			msm_dp_ctrl_fec_config(ctrl, false);
+			return ret;
+		}
+	}
 
 	return ret;
 }
@@ -2784,6 +3354,19 @@ void msm_dp_ctrl_off_link(struct msm_dp_ctrl *msm_dp_ctrl,
 	if (ctrl->link_clks_on) {
 		msm_dp_panel_disable_vsc_sdp(panel);
 		msm_dp_panel_disable_hdr_sdp(panel);
+
+		/*
+		 * The stream clock is already off here, so only the link block
+		 * and the sink are touched; the pixel-clocked data throttle is
+		 * reprogrammed by the next stream enable.
+		 */
+		if (panel->msm_dp_mode.dsc_en) {
+			msm_dp_ctrl_sink_dsc_enable(ctrl, false);
+			msm_dp_ctrl_fec_config(ctrl, false);
+			msm_dp_panel_dsc_link_disable(panel);
+		}
+		msm_dp_panel_stream_off(panel);
+
 		msm_dp_ctrl_mainlink_disable(ctrl);
 	}
 
@@ -2887,6 +3470,16 @@ static int msm_dp_ctrl_clk_init(struct msm_dp_ctrl *msm_dp_ctrl)
 	if (rc)
 		return rc;
 
+	ctrl->dpin_clk = devm_clk_get_optional(dev, "ctrl_link_dpin");
+	if (IS_ERR(ctrl->dpin_clk))
+		return dev_err_probe(dev, PTR_ERR(ctrl->dpin_clk),
+				     "failed to get ctrl_link_dpin clock\n");
+
+	ctrl->usb4_link_clk = devm_clk_get_optional(dev, "ctrl_usb4_link_iface");
+	if (IS_ERR(ctrl->usb4_link_clk))
+		return dev_err_probe(dev, PTR_ERR(ctrl->usb4_link_clk),
+				     "failed to get ctrl_usb4_link_iface clock\n");
+
 	ctrl->pixel_clk = devm_clk_get(dev, "stream_pixel");
 	if (IS_ERR(ctrl->pixel_clk))
 		return PTR_ERR(ctrl->pixel_clk);
@@ -2926,6 +3519,7 @@ struct msm_dp_ctrl *msm_dp_ctrl_get(struct device *dev, struct msm_dp_link *link
 	if (ret)
 		dev_err(dev, "failed to add DP OPP table\n");
 
+	spin_lock_init(&ctrl->link_irq_lock);
 	init_completion(&ctrl->idle_comp);
 	init_completion(&ctrl->psr_op_comp);
 	init_completion(&ctrl->video_comp);
