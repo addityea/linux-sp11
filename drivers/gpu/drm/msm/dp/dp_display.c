@@ -13,6 +13,8 @@
 #include <linux/delay.h>
 #include <linux/string_choices.h>
 #include <linux/workqueue.h>
+#include <linux/wait.h>
+#include <linux/soc/qcom/usb4-dp.h>
 #include <drm/display/drm_dp_aux_bus.h>
 #include <drm/display/drm_hdmi_audio_helper.h>
 #include <drm/drm_edid.h>
@@ -55,6 +57,7 @@ struct msm_dp_display_private {
 	/* state variables */
 	bool core_initialized;
 	bool phy_initialized;
+	bool link_pm_ref;
 	bool audio_supported;
 	/* Pending DPU peripheral flush, set before encoder enable. */
 	bool sdp_needs_flush;
@@ -64,12 +67,32 @@ struct msm_dp_display_private {
 	bool stream_link_attempted;
 	struct work_struct link_status_work;
 
+	struct mutex usb4_lock;
+	struct mutex usb4_link_lock;
+	struct work_struct usb4_hpd_work;
+	wait_queue_head_t usb4_stop_wait;
+	bool usb4_bound;
+	bool usb4_attached;
+	bool usb4_connected;
+	bool usb4_irq;
+
 	/* Serializes HPD, stream and PSR operations while runtime active. */
 	struct mutex plugged_lock;
 	bool plugged;
 	/* Protected by plugged_lock, including accesses from link_status_work. */
 	bool link_failed;
 	bool link_status_notified;
+
+	/*
+	 * Latest status from hpd_notify(), handled by hpd_work. A Type-C port
+	 * can report HPD and withdraw it again before the sink ever answers
+	 * AUX; the notifier must neither block on those transfers nor have a
+	 * disconnect wait behind them.
+	 */
+	struct work_struct hpd_work;
+	enum drm_connector_status hpd_status;	/* from the HPD source */
+	enum drm_connector_status work_status;	/* to apply, also detect's */
+	struct task_struct *detect_task;	/* detect() awaiting its echo */
 
 	struct drm_device *drm_dev;
 
@@ -250,6 +273,9 @@ static void msm_dp_display_link_status_work(struct work_struct *work)
 		drm_kms_helper_connector_hotplug_event(connector);
 }
 
+static void msm_dp_usb4_detach_locked(struct device *dev);
+static void msm_dp_hpd_work(struct work_struct *work);
+
 static int msm_dp_display_bind(struct device *dev, struct device *master,
 			   void *data)
 {
@@ -269,6 +295,9 @@ static int msm_dp_display_bind(struct device *dev, struct device *master,
 		goto end;
 	}
 
+	mutex_lock(&dp->usb4_lock);
+	dp->usb4_bound = true;
+	mutex_unlock(&dp->usb4_lock);
 	return 0;
 end:
 	return rc;
@@ -281,6 +310,13 @@ static void msm_dp_display_unbind(struct device *dev, struct device *master,
 	struct msm_drm_private *priv = dev_get_drvdata(master);
 
 	cancel_work_sync(&dp->link_status_work);
+
+	/* Stop new attachment/events before draining work using DRM objects. */
+	mutex_lock(&dp->usb4_lock);
+	dp->usb4_bound = false;
+	mutex_unlock(&dp->usb4_lock);
+	msm_dp_usb4_detach_locked(dev);
+
 	of_dp_aux_depopulate_bus(dp->aux);
 
 	msm_dp_aux_unregister(dp->aux);
@@ -399,6 +435,16 @@ static int msm_dp_display_host_phy_init(struct msm_dp_display_private *dp)
 	return 0;
 }
 
+static void msm_dp_usb4_release_trace(struct msm_dp_display_private *dp,
+				      const char *phase)
+{
+	if (dp->aux && msm_dp_aux_usb4_attached(dp->aux))
+		dev_info(&dp->msm_dp_display.pdev->dev,
+			 "USB4 release trace: %s power=%d link_ref=%d phy=%d core=%d\n",
+			 phase, dp->msm_dp_display.power_on, dp->link_pm_ref,
+			 dp->phy_initialized, dp->core_initialized);
+}
+
 static void msm_dp_display_host_phy_exit(struct msm_dp_display_private *dp)
 {
 	drm_dbg_dp(dp->drm_dev, "type=%d core_init=%d phy_init=%d\n",
@@ -472,6 +518,13 @@ static int msm_dp_display_handle_irq_hpd(struct msm_dp_display_private *dp)
 	return 0;
 }
 
+/* The native sink was reported gone; a USB4 tunnel reports HPD separately. */
+static bool msm_dp_display_hpd_gone(struct msm_dp_display_private *dp)
+{
+	return READ_ONCE(dp->hpd_status) == connector_status_disconnected &&
+	       !msm_dp_aux_usb4_attached(dp->aux);
+}
+
 static int msm_dp_hpd_plug_handle(struct msm_dp_display_private *dp)
 {
 	int ret;
@@ -502,6 +555,11 @@ static int msm_dp_hpd_plug_handle(struct msm_dp_display_private *dp)
 		pm_runtime_put_sync(&pdev->dev);
 		return ret;
 	}
+
+	/* Pairs with the barrier in msm_dp_bridge_hpd_notify(). */
+	smp_mb();
+	if (msm_dp_display_hpd_gone(dp))
+		msm_dp_aux_enable_xfers(dp->aux, false);
 
 	ret = msm_dp_display_process_hpd_high(dp);
 
@@ -540,6 +598,7 @@ static int msm_dp_hpd_unplug_handle(struct msm_dp_display_private *dp)
 
 	dp->panel->video_test = false;
 
+	msm_dp_usb4_release_trace(dp, "unplug enter");
 	msm_dp_aux_enable_xfers(dp->aux, false);
 
 	drm_dbg_dp(dp->drm_dev, "Before, type=%d sink_count=%d\n",
@@ -584,7 +643,9 @@ static int msm_dp_hpd_unplug_handle(struct msm_dp_display_private *dp)
 	dp->plugged = false;
 	mutex_unlock(&dp->plugged_lock);
 
+	msm_dp_usb4_release_trace(dp, "unplug runtime put enter");
 	pm_runtime_put_sync(&pdev->dev);
+	msm_dp_usb4_release_trace(dp, "unplug runtime put returned");
 
 	return 0;
 }
@@ -620,6 +681,268 @@ static int msm_dp_irq_hpd_handle(struct msm_dp_display_private *dp)
 
 	return rc;
 }
+
+/* Candidate-only handoff: Type-C USB4 negotiation is not a display event. */
+static void msm_dp_usb4_hpd_work(struct work_struct *work)
+{
+	struct msm_dp_display_private *dp =
+		container_of(work, struct msm_dp_display_private, usb4_hpd_work);
+	bool connected, irq;
+	int ret = 0;
+
+	mutex_lock(&dp->usb4_lock);
+	if (!dp->usb4_bound || !dp->usb4_attached || !dp->msm_dp_display.connector) {
+		mutex_unlock(&dp->usb4_lock);
+		return;
+	}
+	connected = dp->usb4_connected;
+	irq = dp->usb4_irq;
+	dp->usb4_irq = false;
+	mutex_unlock(&dp->usb4_lock);
+
+	/* Never block the host's mailbox worker behind a modeset or AUX I/O. */
+	msm_dp_aux_usb4_set_hpd(dp->aux, connected);
+	if (connected) {
+		if (!dp->plugged)
+			ret = msm_dp_hpd_plug_handle(dp);
+		else if (irq)
+			ret = msm_dp_irq_hpd_handle(dp);
+	} else {
+		ret = msm_dp_hpd_unplug_handle(dp);
+	}
+	if (ret)
+		dev_err(&dp->msm_dp_display.pdev->dev,
+			"USB4 display event failed: %d\n", ret);
+	if (dp->drm_dev)
+		drm_kms_helper_hotplug_event(dp->drm_dev);
+}
+
+static int msm_dp_usb4_attach_locked(struct device *dev, struct drm_dp_aux *aux,
+		      const struct msm_dp_usb4_ops *ops, void *data)
+{
+	struct msm_dp_display_private *dp;
+	int ret;
+
+	if (!dev || !aux || !aux->transfer || !ops || !ops->configure_link)
+		return -ENODEV;
+	if (!dev_get_drvdata(dev))
+		return -EPROBE_DEFER;
+	dp = dev_get_dp_display_private(dev);
+	if (dp->id != MSM_DP_CONTROLLER_0 || dp->msm_dp_display.is_edp)
+		return -ENODEV;
+	if (!dp->msm_dp_display.connector || !dp->drm_dev || !dp->drm_dev->registered)
+		return -EPROBE_DEFER;
+	mutex_lock(&dp->usb4_lock);
+	if (!dp->usb4_bound || !dp->drm_dev) {
+		ret = -EPROBE_DEFER;
+		goto out;
+	}
+	if (dp->usb4_attached || dp->plugged || dp->link_pm_ref) {
+		ret = -EBUSY;
+		goto out;
+	}
+	ret = msm_dp_aux_usb4_set(dp->aux, aux, ops, data);
+	if (!ret) {
+		dp->usb4_attached = true;
+		dp->usb4_connected = false;
+		dp->usb4_irq = false;
+	}
+out:
+	mutex_unlock(&dp->usb4_lock);
+	return ret;
+}
+
+int msm_dp_usb4_attach(struct device *dev, struct drm_dp_aux *aux,
+		      const struct msm_dp_usb4_ops *ops, void *data)
+{
+	int ret;
+
+	if (!dev)
+		return -ENODEV;
+	device_lock(dev);
+	ret = msm_dp_usb4_attach_locked(dev, aux, ops, data);
+	device_unlock(dev);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(msm_dp_usb4_attach);
+
+static int msm_dp_usb4_hpd_locked(struct device *dev, bool connected, bool irq)
+{
+	struct msm_dp_display_private *dp;
+	int ret = 0;
+
+	if (!dev || !dev_get_drvdata(dev))
+		return -ENODEV;
+	dp = dev_get_dp_display_private(dev);
+	mutex_lock(&dp->usb4_lock);
+	if (!dp->usb4_bound || !dp->usb4_attached) {
+		ret = -ENODEV;
+	} else {
+		dp->usb4_connected = connected;
+		dp->usb4_irq |= irq;
+		schedule_work(&dp->usb4_hpd_work);
+	}
+	mutex_unlock(&dp->usb4_lock);
+	return ret;
+}
+
+int msm_dp_usb4_hpd(struct device *dev, bool connected, bool irq)
+{
+	int ret;
+
+	if (!dev)
+		return -ENODEV;
+	device_lock(dev);
+	ret = msm_dp_usb4_hpd_locked(dev, connected, irq);
+	device_unlock(dev);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(msm_dp_usb4_hpd);
+
+int msm_dp_usb4_sleep_prepare(struct device *dev)
+{
+	struct msm_dp_display_private *dp;
+	int ret;
+
+	if (!dev)
+		return -ENODEV;
+	device_lock(dev);
+	if (!dev_get_drvdata(dev)) {
+		ret = -ENODEV;
+		goto out;
+	}
+	dp = dev_get_dp_display_private(dev);
+	if (!dp || !dp->drm_dev || !dp->usb4_attached) {
+		ret = -ENODEV;
+		goto out;
+	}
+	/* Drain HPD before taking the atomic snapshot, without a modeset lock. */
+	flush_work(&dp->usb4_hpd_work);
+	ret = msm_kms_usb4_sleep_prepare(dp->drm_dev);
+	dev_dbg(dev, "USB4 sleep modeset saved: ret=%d power=%d link_ref=%d\n",
+		ret, dp->msm_dp_display.power_on, dp->link_pm_ref);
+out:
+	device_unlock(dev);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(msm_dp_usb4_sleep_prepare);
+
+int msm_dp_usb4_sleep_complete(struct device *dev)
+{
+	struct msm_dp_display_private *dp;
+	int ret;
+
+	if (!dev)
+		return -ENODEV;
+	device_lock(dev);
+	if (!dev_get_drvdata(dev)) {
+		ret = -ENODEV;
+		goto out;
+	}
+	dp = dev_get_dp_display_private(dev);
+	if (!dp || !dp->drm_dev) {
+		ret = -ENODEV;
+		goto out;
+	}
+	flush_work(&dp->usb4_hpd_work);
+	ret = msm_kms_usb4_sleep_complete(dp->drm_dev);
+	dev_dbg(dev, "USB4 sleep modeset restored: ret=%d power=%d link_ref=%d\n",
+		ret, dp->msm_dp_display.power_on, dp->link_pm_ref);
+out:
+	device_unlock(dev);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(msm_dp_usb4_sleep_complete);
+
+/* Stop reporting HPD before release. DRM owns active-stream teardown. */
+static int msm_dp_usb4_hpd_sync_locked(struct device *dev, bool connected, bool irq)
+{
+	struct msm_dp_display_private *dp;
+	int ret;
+
+	dev_dbg(dev, "USB4 HPD sync: enter connected=%d\n", connected);
+	ret = msm_dp_usb4_hpd_locked(dev, connected, irq);
+	if (ret)
+		return ret;
+	dp = dev_get_dp_display_private(dev);
+	dev_dbg(dev, "USB4 HPD sync: flush enter\n");
+	flush_work(&dp->usb4_hpd_work);
+	dev_dbg(dev, "USB4 HPD sync: flush returned power=%d link_ref=%d phy=%d core=%d\n",
+		dp->msm_dp_display.power_on, dp->link_pm_ref,
+		dp->phy_initialized, dp->core_initialized);
+	if (!connected) {
+		/* Userspace completes the atomic disable after HPD. Do not report
+		 * release failure just because that commit has not run yet.
+		 */
+		if (!wait_event_timeout(dp->usb4_stop_wait,
+				!READ_ONCE(dp->msm_dp_display.power_on) &&
+				!READ_ONCE(dp->link_pm_ref), msecs_to_jiffies(1000)))
+			return -ETIMEDOUT;
+		mutex_lock(&dp->usb4_link_lock);
+		if (dp->msm_dp_display.power_on || dp->link_pm_ref) {
+			ret = -EBUSY;
+		} else if (dp->phy_initialized) {
+			/* Unplug may already have dropped its runtime-PM reference. */
+			dev_dbg(dev, "USB4 HPD sync: resume for PHY exit\n");
+			ret = pm_runtime_resume_and_get(dev);
+			dev_dbg(dev, "USB4 HPD sync: resume returned %d\n", ret);
+			if (!ret) {
+				dev_dbg(dev, "USB4 HPD sync: PHY exit enter\n");
+				msm_dp_display_host_phy_exit(dp);
+				dev_dbg(dev, "USB4 HPD sync: PHY exit returned, runtime put\n");
+				pm_runtime_put_sync(dev);
+				dev_dbg(dev, "USB4 HPD sync: runtime put returned\n");
+			}
+		}
+		mutex_unlock(&dp->usb4_link_lock);
+	}
+	return ret;
+}
+
+int msm_dp_usb4_hpd_sync(struct device *dev, bool connected, bool irq)
+{
+	int ret;
+
+	if (!dev)
+		return -ENODEV;
+	device_lock(dev);
+	ret = msm_dp_usb4_hpd_sync_locked(dev, connected, irq);
+	device_unlock(dev);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(msm_dp_usb4_hpd_sync);
+
+static void msm_dp_usb4_detach_locked(struct device *dev)
+{
+	struct msm_dp_display_private *dp;
+
+	if (!dev || !dev_get_drvdata(dev))
+		return;
+	dp = dev_get_dp_display_private(dev);
+	mutex_lock(&dp->usb4_lock);
+	dp->usb4_attached = false;
+	mutex_unlock(&dp->usb4_lock);
+	cancel_work_sync(&dp->usb4_hpd_work);
+	mutex_lock(&dp->usb4_lock);
+	if (msm_dp_aux_usb4_attached(dp->aux)) {
+		msm_dp_aux_usb4_set_hpd(dp->aux, false);
+		msm_dp_hpd_unplug_handle(dp);
+		msm_dp_aux_usb4_set(dp->aux, NULL, NULL, NULL);
+		if (dp->usb4_bound && dp->drm_dev)
+			drm_kms_helper_hotplug_event(dp->drm_dev);
+	}
+	mutex_unlock(&dp->usb4_lock);
+}
+
+void msm_dp_usb4_detach(struct device *dev)
+{
+	if (!dev)
+		return;
+	device_lock(dev);
+	msm_dp_usb4_detach_locked(dev);
+	device_unlock(dev);
+}
+EXPORT_SYMBOL_GPL(msm_dp_usb4_detach);
 
 static void msm_dp_display_deinit_sub_modules(struct msm_dp_display_private *dp)
 {
@@ -693,6 +1016,12 @@ error:
 	return rc;
 }
 
+static enum drm_mode_status msm_dp_display_check_mode(const struct msm_dp_display_private *dp,
+						      const struct drm_display_mode *mode,
+						      bool *dsc_en,
+						      struct drm_dsc_config *dsc,
+						      struct msm_dp_dsc_params *params);
+
 static int msm_dp_display_set_mode(struct msm_dp *msm_dp_display,
 				   const struct drm_display_mode *adjusted_mode,
 				   struct msm_dp_panel *msm_dp_panel,
@@ -720,6 +1049,24 @@ static int msm_dp_display_set_mode(struct msm_dp *msm_dp_display,
 	dp->sdp_needs_flush = old_state->vsc_enabled || state->vsc_enabled ||
 		old_state->hdr_enabled || state->hdr_enabled;
 	msm_dp_panel_init_panel_info(msm_dp_panel, adjusted_mode, bpp ? bpp : 24);
+
+	msm_dp_panel->msm_dp_mode.dsc_en = false;
+	if (!msm_dp_display_check_video_test(msm_dp_display)) {
+		struct msm_dp_display_mode *dp_mode = &msm_dp_panel->msm_dp_mode;
+		bool dsc_en = false;
+
+		if (msm_dp_display_check_mode(dp, adjusted_mode, &dsc_en,
+					      &dp_mode->dsc, &dp_mode->dsc_params) == MODE_OK &&
+		    dsc_en) {
+			dp_mode->dsc_en = true;
+			dp_mode->bpp = MSM_DP_DSC_SRC_BPP;
+		}
+	}
+
+	drm_dbg_dp(dp->drm_dev, "%dx%d@%d bpp=%d dsc=%d\n",
+		   adjusted_mode->hdisplay, adjusted_mode->vdisplay,
+		   drm_mode_vrefresh(adjusted_mode), msm_dp_panel->msm_dp_mode.bpp,
+		   msm_dp_panel->msm_dp_mode.dsc_en);
 
 	/* populate wide_bus_support to different layers */
 	dp->ctrl->wide_bus_en =
@@ -794,6 +1141,7 @@ static int msm_dp_display_prepare(struct msm_dp_display_private *dp)
 	}
 
 	dp->stream_pm_active = true;
+	dp->link_pm_ref = true;
 
 	return 0;
 }
@@ -828,6 +1176,12 @@ static int msm_dp_display_prepare_link_locked(struct msm_dp_display_private *dp,
 		DRM_ERROR("Failed link training (rc=%d)\n", rc);
 		return rc;
 	}
+
+	/* Autonomous USB4 training above already completed receiver training and
+	 * clock synchronization. Native stream preparation would train it again.
+	 */
+	if (msm_dp_aux_usb4_attached(dp->aux))
+		return 0;
 
 	return msm_dp_ctrl_prepare_stream_on(dp->ctrl, dp->panel, force_link_train);
 }
@@ -932,6 +1286,114 @@ static int msm_dp_display_disable(struct msm_dp_display_private *dp,
 	return 0;
 }
 
+/*
+ * Two DPU layer mixers of 2560 pixels feed one DisplayPort interface through
+ * the 3D merge block. Wider modes need four mixers, which the DPU combines
+ * into a single interface only through the four-encoder DSC merge path.
+ */
+#define DP_MAX_UNCOMPRESSED_WIDTH	5120
+#define DP_MIXER_WIDTH			2560
+
+static bool msm_dp_display_dsc_allowed(const struct msm_dp_display_private *dp,
+				       const struct drm_display_mode *mode)
+{
+	const struct msm_dp *msm_dp_display = &dp->msm_dp_display;
+
+	if (msm_dp_display->is_edp || !dp->panel->dsc_capable)
+		return false;
+
+	/* Do not advertise DSC on a tunnel without a verified FEC contract. */
+	if (msm_dp_aux_usb4_attached(dp->aux) &&
+	    !msm_dp_aux_usb4_fec_supported(dp->aux))
+		return false;
+
+	/* the data throttle assumes the wide bus, two pixels per clock */
+	if (!dp->wide_bus_supported ||
+	    drm_mode_is_420_only(&msm_dp_display->connector->display_info, mode))
+		return false;
+
+	return true;
+}
+
+/*
+ * Check whether a mode can be driven, and whether it has to be compressed.
+ * With DSC the configuration is returned through @dsc and @params.
+ */
+static enum drm_mode_status msm_dp_display_check_mode(const struct msm_dp_display_private *dp,
+						      const struct drm_display_mode *mode,
+						      bool *dsc_en,
+						      struct drm_dsc_config *dsc,
+						      struct msm_dp_dsc_params *params)
+{
+	const u32 num_components = 3, default_bpp = 24;
+	const struct msm_dp *msm_dp_display = &dp->msm_dp_display;
+	const struct msm_dp_link_info *link_info = &dp->panel->link_info;
+	u32 mode_bpp, intf_pclk_khz = mode->clock;
+	u64 link_rate_khz, mode_rate_khz;
+	unsigned int min_slices;
+	bool is_yuv_420, fits;
+
+	*dsc_en = false;
+
+	is_yuv_420 = drm_mode_is_420_only(&msm_dp_display->connector->display_info, mode);
+
+	/*
+	 * YUV 420 is carried over DP by signalling the colorimetry through a
+	 * VSC SDP, so a 420-only mode cannot be driven without VSC SDP support.
+	 */
+	if (is_yuv_420 && !dp->panel->vsc_sdp_supported)
+		return MODE_NO_420;
+
+	if (is_yuv_420 || dp->wide_bus_supported)
+		intf_pclk_khz /= 2;
+
+	if (intf_pclk_khz > DP_MAX_PIXEL_CLK_KHZ)
+		return MODE_CLOCK_HIGH;
+
+	mode_bpp = msm_dp_display->connector->display_info.bpc * num_components;
+	if (!mode_bpp)
+		mode_bpp = default_bpp;
+
+	/*
+	 * Every pixel still crosses the cable in wide bus mode, so the link
+	 * budget is checked against the real pixel clock.
+	 */
+	mode_bpp = msm_dp_panel_get_mode_bpp(dp->panel, mode_bpp, mode->clock);
+
+	mode_rate_khz = (u64)mode->clock * mode_bpp;
+	link_rate_khz = (u64)link_info->num_lanes * link_info->rate * 8;
+
+	fits = mode_rate_khz <= link_rate_khz &&
+	       mode->hdisplay <= DP_MAX_UNCOMPRESSED_WIDTH;
+
+	if (fits)
+		return MODE_OK;
+
+	if (!msm_dp_display_dsc_allowed(dp, mode))
+		return fits ? MODE_OK : MODE_BAD;
+
+	/*
+	 * The DPU merges two DSC encoders into the interface, or four when
+	 * the mode is wider than two mixers; every encoder needs whole slices.
+	 */
+	min_slices = mode->hdisplay > 2 * DP_MIXER_WIDTH ? 4 : 2;
+
+	if (msm_dp_panel_dsc_prepare(dp->panel, mode, min_slices, dsc, params))
+		return fits ? MODE_OK : MODE_BAD;
+
+	mode_rate_khz = msm_dp_panel_dsc_link_rate_khz(dp->panel, mode, params);
+	if (mode_rate_khz > link_rate_khz) {
+		drm_dbg_dp(dp->drm_dev,
+			   "%dx%d@%d compressed needs %llu kbit/s, link %llu\n",
+			   mode->hdisplay, mode->vdisplay, drm_mode_vrefresh(mode),
+			   mode_rate_khz, link_rate_khz);
+		return fits ? MODE_OK : MODE_BAD;
+	}
+
+	*dsc_en = true;
+	return MODE_OK;
+}
+
 /**
  * msm_dp_display_mode_valid - callback to determine if specified mode is valid
  * @dp: Pointer to dp display structure
@@ -943,53 +1405,91 @@ enum drm_mode_status msm_dp_display_mode_valid(struct msm_dp *dp,
 					       const struct drm_display_info *info,
 					       const struct drm_display_mode *mode)
 {
-	const u32 num_components = 3, default_bpp = 24;
 	struct msm_dp_display_private *msm_dp_display;
-	struct msm_dp_link_info *link_info;
-	u32 mode_rate_khz = 0, supported_rate_khz = 0, mode_bpp = 0;
-	int mode_pclk_khz = mode->clock;
-	int link_pclk_khz;
-	bool is_yuv_420;
+	struct msm_dp_dsc_params params;
+	struct drm_dsc_config dsc;
+	bool dsc_en;
 
-	if (!dp || !mode_pclk_khz || !dp->connector) {
+	if (!dp || !mode->clock || !dp->connector) {
 		DRM_ERROR("invalid params\n");
 		return -EINVAL;
 	}
 
 	msm_dp_display = container_of(dp, struct msm_dp_display_private, msm_dp_display);
-	link_info = &msm_dp_display->panel->link_info;
 
-	is_yuv_420 = drm_mode_is_420_only(&dp->connector->display_info, mode);
+	return msm_dp_display_check_mode(msm_dp_display, mode, &dsc_en, &dsc, &params);
+}
 
-	/*
-	 * YUV 420 is carried over DP by signalling the colorimetry through a
-	 * VSC SDP, so a 420-only mode cannot be driven without VSC SDP support.
-	 */
-	if (is_yuv_420 && !msm_dp_display->panel->vsc_sdp_supported)
-		return MODE_NO_420;
+/**
+ * msm_dp_dsc_enabled_for_mode - tell whether a mode will be compressed
+ * @dp: Pointer to dp display structure
+ * @mode: Pointer to the (adjusted) drm mode
+ *
+ * The DPU decides its topology in atomic check, before the mode is
+ * programmed in the bridge's pre-enable, so the decision is recomputed here.
+ */
+bool msm_dp_dsc_enabled_for_mode(const struct msm_dp *dp, const struct drm_display_mode *mode)
+{
+	const struct msm_dp_display_private *msm_dp_display;
+	struct msm_dp_dsc_params params;
+	struct drm_dsc_config dsc;
+	bool dsc_en = false;
 
-	link_pclk_khz = is_yuv_420 ? mode_pclk_khz / 2 : mode_pclk_khz;
+	if (!dp || !mode || !mode->clock || !dp->connector)
+		return false;
 
-	if (is_yuv_420 || msm_dp_display->wide_bus_supported)
-		mode_pclk_khz /= 2;
+	msm_dp_display = container_of(dp, struct msm_dp_display_private, msm_dp_display);
 
-	if (mode_pclk_khz > DP_MAX_PIXEL_CLK_KHZ)
-		return MODE_CLOCK_HIGH;
+	if (msm_dp_display_check_mode(msm_dp_display, mode, &dsc_en, &dsc, &params) != MODE_OK)
+		return false;
 
-	mode_bpp = dp->connector->display_info.bpc * num_components;
-	if (!mode_bpp)
-		mode_bpp = default_bpp;
+	return dsc_en;
+}
 
-	mode_bpp = msm_dp_panel_get_mode_bpp(msm_dp_display->panel,
-			mode_bpp, link_pclk_khz);
+/**
+ * msm_dp_dsc_update_pps - refresh the PPS packet before a frame flush
+ * @dp: Pointer to dp display structure
+ */
+void msm_dp_dsc_update_pps(struct msm_dp *dp)
+{
+	struct msm_dp_display_private *msm_dp_display;
 
-	mode_rate_khz = link_pclk_khz * mode_bpp;
-	supported_rate_khz = link_info->num_lanes * link_info->rate * 8;
+	if (!dp || !dp->power_on)
+		return;
 
-	if (mode_rate_khz > supported_rate_khz)
-		return MODE_BAD;
+	msm_dp_display = container_of(dp, struct msm_dp_display_private, msm_dp_display);
+	msm_dp_panel_dsc_update_pps(msm_dp_display->panel);
+}
 
-	return MODE_OK;
+/**
+ * msm_dp_get_dsc_config - DSC configuration of the mode being programmed
+ * @dp: Pointer to dp display structure
+ * @timing: extra interface timing for the compressed stream, may be NULL
+ *
+ * Returns: the DSC configuration, or NULL when the stream is uncompressed
+ */
+struct drm_dsc_config *msm_dp_get_dsc_config(struct msm_dp *dp,
+					    struct msm_dp_dsc_intf_timing *timing)
+{
+	struct msm_dp_display_private *msm_dp_display;
+	struct msm_dp_display_mode *dp_mode;
+
+	if (!dp)
+		return NULL;
+
+	msm_dp_display = container_of(dp, struct msm_dp_display_private, msm_dp_display);
+	dp_mode = &msm_dp_display->panel->msm_dp_mode;
+
+	if (!dp_mode->dsc_en)
+		return NULL;
+
+	if (timing) {
+		timing->extra_dto_cycles = dp_mode->dsc_params.pclk_per_line;
+		timing->extra_disp_width = dp_mode->dsc_params.extra_width;
+		timing->pclk_factor = dp_mode->dsc_params.pclk_factor;
+	}
+
+	return &dp_mode->dsc;
 }
 
 int msm_dp_display_get_modes(struct msm_dp *dp)
@@ -1150,6 +1650,23 @@ enum drm_connector_status msm_dp_bridge_detect(struct drm_bridge *bridge,
 
 	priv = container_of(dp, struct msm_dp_display_private, msm_dp_display);
 
+	/* The router owns detection; the HPD worker already acquired sink caps. */
+	if (msm_dp_aux_usb4_attached(priv->aux))
+		return msm_dp_aux_link_plugged(priv->aux) && READ_ONCE(priv->plugged) &&
+			priv->link->sink_count ? connector_status_connected :
+			connector_status_disconnected;
+
+	/*
+	 * The bridge connector passes this result to hpd_notify() right after
+	 * detect() returns; mark that call so it is not taken for the HPD
+	 * source reporting the sink gone.
+	 */
+	WRITE_ONCE(priv->detect_task, current);
+
+	/* No AUX transfer can reach a sink whose HPD was withdrawn. */
+	if (msm_dp_display_hpd_gone(priv))
+		return status;
+
 	ret = pm_runtime_resume_and_get(&dp->pdev->dev);
 	if (ret) {
 		DRM_ERROR("failed to pm_runtime_resume\n");
@@ -1167,6 +1684,12 @@ enum drm_connector_status msm_dp_bridge_detect(struct drm_bridge *bridge,
 	phy_deinit = ret;
 
 	msm_dp_aux_enable_xfers(priv->aux, true);
+
+	smp_mb();
+	if (msm_dp_display_hpd_gone(priv)) {
+		msm_dp_aux_enable_xfers(priv->aux, false);
+		goto end;
+	}
 
 	ret = msm_dp_aux_is_link_connected(priv->aux);
 	DRM_DEBUG_DP("aux link status: %x\n", ret);
@@ -1479,6 +2002,13 @@ static int msm_dp_display_probe(struct platform_device *pdev)
 	dp->hpd_isr_status = 0;
 
 	mutex_init(&dp->plugged_lock);
+	mutex_init(&dp->usb4_lock);
+	mutex_init(&dp->usb4_link_lock);
+	INIT_WORK(&dp->usb4_hpd_work, msm_dp_usb4_hpd_work);
+	INIT_WORK(&dp->hpd_work, msm_dp_hpd_work);
+	dp->hpd_status = connector_status_unknown;
+	dp->work_status = connector_status_unknown;
+	init_waitqueue_head(&dp->usb4_stop_wait);
 	INIT_WORK(&dp->link_status_work, msm_dp_display_link_status_work);
 
 	rc = msm_dp_display_get_io(dp);
@@ -1529,6 +2059,8 @@ static void msm_dp_display_remove(struct platform_device *pdev)
 {
 	struct msm_dp_display_private *dp = dev_get_dp_display_private(&pdev->dev);
 
+	msm_dp_usb4_detach_locked(&pdev->dev);
+	cancel_work_sync(&dp->hpd_work);
 	component_del(&pdev->dev, &msm_dp_display_comp_ops);
 	msm_dp_display_deinit_sub_modules(dp);
 	platform_set_drvdata(pdev, NULL);
@@ -1538,13 +2070,17 @@ static int msm_dp_pm_runtime_suspend(struct device *dev)
 {
 	struct msm_dp_display_private *dp = dev_get_dp_display_private(dev);
 
+	msm_dp_usb4_release_trace(dp, "runtime suspend IRQ disable enter");
 	disable_irq(dp->irq);
+	msm_dp_usb4_release_trace(dp, "runtime suspend IRQ disabled");
 
 	if (dp->msm_dp_display.is_edp) {
 		msm_dp_display_host_phy_exit(dp);
 		msm_dp_aux_hpd_disable(dp->aux);
 	}
+	msm_dp_usb4_release_trace(dp, "runtime suspend host deinit enter");
 	msm_dp_display_host_deinit(dp);
+	msm_dp_usb4_release_trace(dp, "runtime suspend host deinit returned");
 
 	return 0;
 }
@@ -1562,7 +2098,9 @@ static int msm_dp_pm_runtime_resume(struct device *dev)
 	 * HPD block is enabled at msm_dp_bridge_hpd_enable()
 	 * PHY will be enabled at plugin handler later
 	 */
+	msm_dp_usb4_release_trace(dp, "runtime resume host init enter");
 	msm_dp_display_host_init(dp);
+	msm_dp_usb4_release_trace(dp, "runtime resume host init returned");
 	if (dp->msm_dp_display.is_edp) {
 		msm_dp_aux_hpd_enable(dp->aux);
 		ret = msm_dp_display_host_phy_init(dp);
@@ -1582,6 +2120,42 @@ static const struct dev_pm_ops msm_dp_pm_ops = {
 	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
 				pm_runtime_force_resume)
 };
+
+static int msm_dp_usb4_route_locked(struct device *dev, unsigned int resource)
+{
+	struct msm_dp_display_private *dp;
+	struct msm_drm_private *priv;
+
+	if (!dev || !dev_get_drvdata(dev) || resource > 3)
+		return -EINVAL;
+	dp = dev_get_dp_display_private(dev);
+	if (dp->id != MSM_DP_CONTROLLER_0 || dp->msm_dp_display.is_edp ||
+	    !READ_ONCE(dp->usb4_bound) || !dp->drm_dev || !dev->parent ||
+	    !of_device_is_compatible(dev->parent->of_node, "qcom,glymur-mdss"))
+		return -ENODEV;
+
+	priv = dp->drm_dev->dev_private;
+	if (!priv || !priv->kms || !priv->kms->funcs->set_usb4_dp_route)
+		return -EOPNOTSUPP;
+
+	/* MDP_TOP routing belongs to DPU and must survive its power collapse. */
+	return priv->kms->funcs->set_usb4_dp_route(priv->kms, resource);
+}
+
+int msm_dp_usb4_route(struct device *dev, unsigned int resource)
+{
+	int ret;
+
+	if (!dev)
+		return -EINVAL;
+	dev_dbg(dev, "USB4 route: device lock enter\n");
+	device_lock(dev);
+	dev_dbg(dev, "USB4 route: device lock acquired\n");
+	ret = msm_dp_usb4_route_locked(dev, resource);
+	device_unlock(dev);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(msm_dp_usb4_route);
 
 static struct platform_driver msm_dp_display_driver = {
 	.probe  = msm_dp_display_probe,
@@ -1616,9 +2190,11 @@ bool msm_dp_needs_periph_flush(const struct msm_dp *msm_dp_display,
 			       const struct drm_display_mode *mode)
 {
 	struct msm_dp_display_private *dp = container_of(msm_dp_display,
-					struct msm_dp_display_private, msm_dp_display);
+						struct msm_dp_display_private, msm_dp_display);
 
-	return dp->sdp_needs_flush;
+	/* VSC and PPS secondary data packets are sent with the peripheral flush */
+	return dp->sdp_needs_flush ||
+	       msm_dp_dsc_enabled_for_mode(msm_dp_display, mode);
 }
 
 bool msm_dp_wide_bus_available(const struct msm_dp *msm_dp_display)
@@ -1746,6 +2322,7 @@ static void msm_dp_display_unprepare(struct msm_dp_display_private *dp)
 	if (dp->stream_pm_active) {
 		pm_runtime_put_sync(&msm_dp_display->pdev->dev);
 		dp->stream_pm_active = false;
+		dp->link_pm_ref = false;
 	}
 
 	drm_dbg_dp(dp->drm_dev, "type=%d Done\n", msm_dp_display->connector_type);
@@ -1760,6 +2337,10 @@ void msm_dp_display_atomic_enable(struct msm_dp *msm_dp_display,
 	struct msm_dp_display_private *dp;
 
 	dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
+
+	guard(mutex)(&dp->usb4_link_lock);
+	if (msm_dp_aux_usb4_attached(dp->aux) && !READ_ONCE(dp->usb4_connected))
+		return;
 
 	bridge_state = drm_atomic_get_new_bridge_state(state, msm_dp_display->bridge);
 	dp_state = to_dp_bridge_state(bridge_state);
@@ -1849,6 +2430,7 @@ void msm_dp_display_atomic_post_disable(struct msm_dp *dp)
 		msm_dp_display_disable(msm_dp_display, msm_dp_display->panel);
 
 	msm_dp_display_unprepare(msm_dp_display);
+	wake_up_all(&msm_dp_display->usb4_stop_wait);
 }
 
 void msm_dp_bridge_hpd_enable(struct drm_bridge *bridge)
@@ -1886,14 +2468,19 @@ void msm_dp_bridge_hpd_disable(struct drm_bridge *bridge)
 	pm_runtime_put_sync(&msm_dp_display->pdev->dev);
 }
 
-void msm_dp_bridge_hpd_notify(struct drm_bridge *bridge,
-			      struct drm_connector *connector,
-			      enum drm_connector_status status)
+static void msm_dp_hpd_work(struct work_struct *work)
 {
-	struct msm_dp_bridge *msm_dp_bridge = to_dp_bridge(bridge);
-	struct msm_dp *msm_dp_display = msm_dp_bridge->msm_dp_display;
-	struct msm_dp_display_private *dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
+	struct msm_dp_display_private *dp =
+		container_of(work, struct msm_dp_display_private, hpd_work);
+	struct msm_dp *msm_dp_display = &dp->msm_dp_display;
+	enum drm_connector_status status = READ_ONCE(dp->work_status);
 	u32 hpd_link_status = 0;
+	bool was_plugged;
+	int sink_count;
+
+	/* The allocated router is the sole HPD owner while AUX is routed. */
+	if (msm_dp_aux_usb4_attached(dp->aux))
+		return;
 
 	if (pm_runtime_resume_and_get(&msm_dp_display->pdev->dev)) {
 		DRM_ERROR("failed to pm_runtime_resume\n");
@@ -1901,6 +2488,8 @@ void msm_dp_bridge_hpd_notify(struct drm_bridge *bridge,
 	}
 
 	hpd_link_status = msm_dp_aux_is_link_connected(dp->aux);
+	was_plugged = READ_ONCE(dp->plugged);
+	sink_count = dp->link->sink_count;
 
 	drm_dbg_dp(dp->drm_dev, "type=%d link hpd_link_status=0x%x, status=%d\n",
 		   msm_dp_display->connector_type, hpd_link_status, status);
@@ -1919,4 +2508,44 @@ void msm_dp_bridge_hpd_notify(struct drm_bridge *bridge,
 	}
 
 	pm_runtime_put_sync(&msm_dp_display->pdev->dev);
+
+	/*
+	 * The notifier's hotplug event may have been probed before this ran;
+	 * report the change again. Unchanged results stay quiet, as detect()
+	 * notifies too.
+	 */
+	if (READ_ONCE(dp->plugged) != was_plugged || dp->link->sink_count != sink_count)
+		drm_kms_helper_hotplug_event(dp->drm_dev);
+}
+
+void msm_dp_bridge_hpd_notify(struct drm_bridge *bridge,
+			      struct drm_connector *connector,
+			      enum drm_connector_status status)
+{
+	struct msm_dp_bridge *msm_dp_bridge = to_dp_bridge(bridge);
+	struct msm_dp *msm_dp_display = msm_dp_bridge->msm_dp_display;
+	struct msm_dp_display_private *dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
+
+	/* The allocated router is the sole HPD owner while AUX is routed. */
+	if (msm_dp_aux_usb4_attached(dp->aux))
+		return;
+
+	/*
+	 * Record the status first, then stop transfers to a sink that went
+	 * away: an HPD handler already waiting on AUX fails fast instead of
+	 * timing out, and the notifier (e.g. the Type-C altmode worker) never
+	 * waits for AUX itself.
+	 */
+	if (READ_ONCE(dp->detect_task) == current) {
+		WRITE_ONCE(dp->detect_task, NULL);
+	} else {
+		WRITE_ONCE(dp->hpd_status, status);
+		if (status != connector_status_connected) {
+			/* Pairs with the barrier in msm_dp_hpd_plug_handle(). */
+			smp_mb();
+			msm_dp_aux_enable_xfers(dp->aux, false);
+		}
+	}
+	WRITE_ONCE(dp->work_status, status);
+	queue_work(system_long_wq, &dp->hpd_work);
 }
