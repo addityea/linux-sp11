@@ -1954,11 +1954,6 @@
 		wakeup-source;
 		mode-switch;
 
-		port {
-			usb4_0_mode_in: endpoint {
-			};
-		};
-
 		/*
 		 * arch1-27+: superseded by the Glymur-line frontend node
 		 * usb4_0 below (full MCU bring-up, NHI adapter, Type-C
@@ -1966,6 +1961,11 @@
 		 * the two drivers must not own the same MMIO at once.
 		 */
 		status = "disabled";
+
+		port {
+			usb4_0_mode_in: endpoint {
+			};
+		};
 	};
 
 	/*
