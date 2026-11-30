@@ -1003,6 +1003,7 @@ bool nhi_handle_interrupt(struct tb_nhi *nhi, unsigned int cause)
 
 	return rearm;
 }
+EXPORT_SYMBOL_GPL(nhi_handle_interrupt);
 
 void nhi_interrupt_work(struct work_struct *work)
 {
@@ -1328,6 +1329,7 @@ err_shutdown:
 	nhi_shutdown(nhi);
 	return res;
 }
+EXPORT_SYMBOL_GPL(nhi_probe);
 
 /**
  * nhi_remove() - Remove a successfully probed NHI domain
@@ -1350,6 +1352,7 @@ void nhi_remove(struct tb_nhi *nhi)
 	nhi_shutdown(nhi);
 	dev_set_drvdata(nhi->dev, NULL);
 }
+EXPORT_SYMBOL_GPL(nhi_remove);
 
 /*
  * The tunneled pci bridges are siblings of us. Use resume_noirq to reenable
