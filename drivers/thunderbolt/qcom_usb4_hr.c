@@ -1632,6 +1632,18 @@ static ssize_t uc_pan_cmd_store(struct device *dev, struct device_attribute
 		return -ENODEV;
 	mailbox = hr->regs[6] + 0x1000 + 0xc;
 
+	/*
+	 * Field evidence 2026-11-30: writing a PAN connect word while the
+	 * QMP combo PHY is still owned by the USB/DP consumers hard-locks
+	 * the SoC instantly (no console output, no pstore; MCU reconnects
+	 * the lanes under a live PHY). The PHY must be held for the router
+	 * (phy_hold=1 -> PHY_SUBMODE_USB4) before the MCU may re-PAN.
+	 */
+	if (!uc_phy_hold) {
+		dev_info(dev, "uc_pan_cmd: BLOCKED (phy_hold=0; PAN with live USB/DP PHY consumers locks the SoC)\n");
+		return -EPERM;
+	}
+
 	if (kstrtoul(buf, 0, &word) || word > U32_MAX || !word)
 		return -EINVAL;
 
