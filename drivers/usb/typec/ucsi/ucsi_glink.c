@@ -16,6 +16,21 @@
 
 #define PMIC_GLINK_MAX_PORTS		3
 
+/*
+ * sp11 vendor quirk (arch1-25): Qualcomm PMIC firmware silently keeps a
+ * TBT-capable dock on the DP fallback CAM; docks like the Belkin TB4 never
+ * assert HPD in that state. force_tbt makes the ucsi core push the partner
+ * Thunderbolt CAM once per partner registration. tbt_am overrides the CAM
+ * index if the firmware numbers its alternate-mode list differently.
+ */
+static bool force_tbt;
+module_param(force_tbt, bool, 0444);
+MODULE_PARM_DESC(force_tbt, "Force-set partner Thunderbolt CAM on TBT docks");
+
+static int tbt_am = -1;
+module_param(tbt_am, int, 0444);
+MODULE_PARM_DESC(tbt_am, "Override CAM index for the TBT partner mode");
+
 #define UCSI_BUF_V1_SIZE		(UCSI_MESSAGE_OUT + (UCSI_MESSAGE_OUT - UCSI_MESSAGE_IN))
 #define UCSI_BUF_V2_SIZE		(UCSIv2_MESSAGE_OUT + (UCSIv2_MESSAGE_OUT - UCSI_MESSAGE_IN))
 
@@ -415,6 +430,10 @@ static int pmic_glink_ucsi_probe(struct auxiliary_device *adev,
 	ucsi->ucsi = ucsi_create(dev, &pmic_glink_ucsi_ops);
 	if (IS_ERR(ucsi->ucsi))
 		return PTR_ERR(ucsi->ucsi);
+
+	/* sp11 vendor quirk: request partner TBT CAM after registration */
+	ucsi->ucsi->vendor_force_tbt = force_tbt;
+	ucsi->ucsi->vendor_tbt_am_override = tbt_am;
 
 	/* Make sure we destroy *after* pmic_glink unregister */
 	ret = devm_add_action_or_reset(dev, pmic_glink_ucsi_destroy, ucsi);

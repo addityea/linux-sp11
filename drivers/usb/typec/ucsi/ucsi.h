@@ -484,6 +484,10 @@ struct ucsi {
 	struct ucsi_connector *connector;
 	struct ucsi_debugfs_entry *debugfs;
 
+	/* sp11 vendor quirk: nudge firmware into partner TBT CAM */
+	bool vendor_force_tbt;
+	int vendor_tbt_am_override;
+
 	struct work_struct resume_work;
 	struct delayed_work work;
 	int work_count;

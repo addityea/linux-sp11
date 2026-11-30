@@ -1605,6 +1605,38 @@ out_unlock:
 }
 static DEVICE_ATTR_WO(uc_activate);
 
+/*
+ * arch1-25 bring-up knob: write one raw MCU mailbox command word (hex).
+ * Mailbox lives at uc_per + 0x1000 + 0xc, the same channel the preset
+ * command (2 | 0x4421<<8) is pushed through during activation; the MCU
+ * zeroes the word when it consumes it.
+ * Windows contract (carved from QcUsb4Filter8380.sys, corroborated by the
+ * Glymur/Yoga reverse engineering): PAN connect is
+ *   1 | mode<<8 | orientation<<9 | board_retimer<<10 | cable_class<<11 |
+ *     speed<<13
+ * with mode 1 = TBT3, 2 = USB4. X1E orientation encoding is unproven;
+ * candidates 1 and 2, plus 0 for firmware-managed. Examples:
+ *   0x101 TBT3 cam=1 orient=1, 0x102 TBT3 orient=2, 0x6 disconnect.
+ */
+static ssize_t uc_pan_cmd_store(struct device *dev, struct device_attribute
+				*attr, const char *buf, size_t count)
+{
+	struct qcom_usb4_hr *hr = dev_get_drvdata(dev);
+	void __iomem *mailbox = hr->regs[6] + 0x1000 + 0xc;
+	unsigned long word;
+	u32 val;
+	int ret;
+
+	if (kstrtoul(buf, 0, &word) || word > U32_MAX || !word)
+		return -EINVAL;
+
+	writel((u32)word, mailbox);
+	ret = readl_poll_timeout(mailbox, val, !val, 1000, 1000000);
+	dev_info(dev, "hr-pan: cmd %#lx mailbox=%#x (%d)\n", word, val, ret);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_WO(uc_pan_cmd);
+
 static struct attribute *qcom_usb4_hr_attrs[] = {
 	&dev_attr_uc_ping.attr,
 	&dev_attr_uc_activate.attr,
@@ -1612,6 +1644,7 @@ static struct attribute *qcom_usb4_hr_attrs[] = {
 	&dev_attr_uc_sb_dump.attr,
 	&dev_attr_uc_ram_dump.attr,
 	&dev_attr_uc_mailbox.attr,
+	&dev_attr_uc_pan_cmd.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(qcom_usb4_hr);
