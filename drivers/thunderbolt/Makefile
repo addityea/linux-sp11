@@ -18,6 +18,10 @@ obj-$(CONFIG_USB4_DMA_TEST) += thunderbolt_dma_test.o
 thunderbolt_stream-${CONFIG_USB4_STREAM} += stream.o
 obj-$(CONFIG_USB4_STREAM) += thunderbolt_stream.o
 
-thunderbolt-$(CONFIG_USB4_QCOM) += qcom-usb4-fw.o qcom-usb4-drom.o qcom-usb4-mcu.o \
+# Separate module on purpose: the qcom frontend references the typec core and
+# the msm display stack, and the typec core already references thunderbolt;
+# folding these objects into thunderbolt.ko closes depmod cycles.
+obj-$(CONFIG_USB4_QCOM) += qcom_usb4.o
+qcom_usb4-objs := qcom-usb4-fw.o qcom-usb4-drom.o qcom-usb4-mcu.o \
 	qcom-usb4-typec.o qcom-usb4-irq.o qcom-usb4-nhi.o qcom-usb4-startup.o \
 	qcom-usb4-events.o qcom-usb4-host.o qcom-usb4-dp.o qcom-usb4-dp-link.o
