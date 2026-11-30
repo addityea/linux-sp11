@@ -87,7 +87,7 @@ config USB4_STREAM
 	  called thunderbolt_stream.
 
 config USB4_QCOM
-	bool "Qualcomm Glymur USB4 host router (bring-up)"
+	tristate "Qualcomm Glymur USB4 host router (bring-up)"
 	depends on OF && QCOM_SMEM && (CLK_GLYMUR_GCC || CLK_X1E80100_GCC) && PINCTRL && MFD_SYSCON
 	depends on ARCH_QCOM || COMPILE_TEST
 	depends on DRM_MSM

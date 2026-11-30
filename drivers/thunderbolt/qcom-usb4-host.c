@@ -1275,3 +1275,33 @@ struct platform_driver qcom_usb4_host_driver = {
 		/* Type-C requests may arrive before startup; do not probe asynchronously. */
 	},
 };
+
+/*
+ * Module entry point. The dp driver object lives in qcom-usb4-dp.c within the
+ * same qcom_usb4 module (declared extern in nhi.h). Registration used to hang
+ * off thunderbolt/pci.c; now that the frontend is its own module it must
+ * register itself.
+ */
+static int __init qcom_usb4_init(void)
+{
+	int ret;
+
+	ret = platform_driver_register(&qcom_usb4_dp_driver);
+	if (ret)
+		return ret;
+
+	ret = platform_driver_register(&qcom_usb4_host_driver);
+	if (ret)
+		platform_driver_unregister(&qcom_usb4_dp_driver);
+
+	return ret;
+}
+
+static void __exit qcom_usb4_exit(void)
+{
+	platform_driver_unregister(&qcom_usb4_host_driver);
+	platform_driver_unregister(&qcom_usb4_dp_driver);
+}
+
+module_init(qcom_usb4_init);
+module_exit(qcom_usb4_exit);
