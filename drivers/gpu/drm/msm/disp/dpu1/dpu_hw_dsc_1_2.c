@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2020-2021, The Linux Foundation. All rights reserved.
- * Copyright (c) 2023 Qualcomm Innovation Center, Inc. All rights reserved
+ * Copyright (c) 2021-2023 Qualcomm Innovation Center, Inc. All rights reserved
  */
 
 #include <drm/drm_managed.h>
@@ -22,7 +22,6 @@
 #define ENC_HSLICE_STATUS          0x08
 #define ENC_OUT_STATUS             0x0C
 #define ENC_INT_STAT               0x10
-#define ENC_INT_CLR                0x14
 #define ENC_INT_MASK               0x18
 #define DSC_MAIN_CONF              0x30
 #define DSC_PICTURE_SIZE           0x34
@@ -57,6 +56,8 @@
 #define DSC_CFG                    0x04
 #define DSC_DATA_IN_SWAP           0x08
 #define DSC_CLK_CTRL               0x0C
+#define DSC_4HS_MERGE_EN           0x10
+#define DSC_4HS_MERGE_CFG          0x14
 
 static int _dsc_calc_output_buf_max_addr(struct dpu_hw_dsc *hw_dsc, int num_softslice)
 {
@@ -82,6 +83,26 @@ static void dpu_hw_dsc_disable_1_2(struct dpu_hw_dsc *hw_dsc)
 
 	DPU_REG_WRITE(hw, sblk->enc.base + ENC_DF_CTRL, 0);
 	DPU_REG_WRITE(hw, sblk->enc.base + DSC_MAIN_CONF, 0);
+}
+
+static void dpu_hw_dsc_config_4hsmerge(struct dpu_hw_dsc *hw_dsc,
+				     bool enable, u32 mode,
+				     u32 padding, u32 alignment)
+{
+	struct dpu_hw_blk_reg_map *hw = &hw_dsc->hw;
+	u32 ctl_base = hw_dsc->caps->sblk->ctl.base;
+	u32 data = 0, en = 0;
+
+	if (enable) {
+		data = alignment << 12;
+		data |= padding << 8;
+		if (mode & DSC_MODE_VIDEO)
+			data |= BIT(0);
+		en = BIT(0);
+	}
+
+	DPU_REG_WRITE(hw, ctl_base + DSC_4HS_MERGE_CFG, data);
+	DPU_REG_WRITE(hw, ctl_base + DSC_4HS_MERGE_EN, en);
 }
 
 static void dpu_hw_dsc_config_1_2(struct dpu_hw_dsc *hw_dsc,
@@ -110,7 +131,9 @@ static void dpu_hw_dsc_config_1_2(struct dpu_hw_dsc *hw_dsc,
 		data |= BIT(1);
 
 	num_active_slice_per_enc = dsc->slice_count;
-	if (mode & DSC_MODE_MULTIPLEX)
+	if (mode & DSC_MODE_4HS_MERGE)
+		num_active_slice_per_enc = dsc->slice_count / 4;
+	else if (mode & DSC_MODE_MULTIPLEX)
 		num_active_slice_per_enc = dsc->slice_count / 2;
 
 	data |= (num_active_slice_per_enc & 0x3) << 7;
@@ -373,11 +396,13 @@ static void _setup_dcs_ops_1_2(struct dpu_hw_dsc_ops *ops)
  * @dev:  Corresponding device for devres management
  * @cfg:  DSC catalog entry for which driver object is required
  * @addr: Mapped register io address of MDP
+ * @mdss_ver: MDSS hardware version
  * Returns: Error code or allocated dpu_hw_dsc context
  */
 struct dpu_hw_dsc *dpu_hw_dsc_init_1_2(struct drm_device *dev,
 				       const struct dpu_dsc_cfg *cfg,
-				       void __iomem *addr)
+				       void __iomem *addr,
+				       const struct dpu_mdss_version *mdss_ver)
 {
 	struct dpu_hw_dsc *c;
 
@@ -391,6 +416,8 @@ struct dpu_hw_dsc *dpu_hw_dsc_init_1_2(struct drm_device *dev,
 	c->idx = cfg->id;
 	c->caps = cfg;
 	_setup_dcs_ops_1_2(&c->ops);
+	if (mdss_ver->core_major_ver >= 9)
+		c->ops.dsc_config_4hsmerge = dpu_hw_dsc_config_4hsmerge;
 
 	return c;
 }

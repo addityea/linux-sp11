@@ -1066,8 +1066,45 @@ static void dpu_kms_mdp_snapshot(struct msm_disp_state *disp_state, struct msm_k
 	pm_runtime_put_sync(&dpu_kms->pdev->dev);
 }
 
+static void dpu_kms_restore_usb4_dp_route(struct dpu_kms *dpu_kms)
+{
+	mutex_lock(&dpu_kms->usb4_route_lock);
+	if (dpu_kms->usb4_dp_route_valid && dpu_kms->hw_mdp) {
+		dpu_hw_setup_usb4_dp_route(dpu_kms->hw_mdp, dpu_kms->usb4_dp_route);
+		dev_info(&dpu_kms->pdev->dev, "USB4 DP route restored: resource=%u\n",
+			 dpu_kms->usb4_dp_route);
+	}
+	mutex_unlock(&dpu_kms->usb4_route_lock);
+}
+
+static int dpu_kms_set_usb4_dp_route(struct msm_kms *kms, unsigned int resource)
+{
+	struct dpu_kms *dpu_kms = to_dpu_kms(kms);
+	struct device *dev = &dpu_kms->pdev->dev;
+	int ret;
+
+	if (resource > 3)
+		return -EINVAL;
+	if (!of_device_is_compatible(dev->of_node, "qcom,glymur-dpu") ||
+	    !dpu_kms->hw_mdp)
+		return -EOPNOTSUPP;
+
+	/* Resume before locking: the resume callback restores the cached route. */
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0)
+		return ret;
+	mutex_lock(&dpu_kms->usb4_route_lock);
+	dpu_kms->usb4_dp_route = resource;
+	dpu_kms->usb4_dp_route_valid = true;
+	dpu_hw_setup_usb4_dp_route(dpu_kms->hw_mdp, resource);
+	mutex_unlock(&dpu_kms->usb4_route_lock);
+	pm_runtime_put_sync(dev);
+	return 0;
+}
+
 static const struct msm_kms_funcs kms_funcs = {
 	.hw_init         = dpu_kms_hw_init,
+	.set_usb4_dp_route = dpu_kms_set_usb4_dp_route,
 	.irq_preinstall  = dpu_core_irq_preinstall,
 	.irq_postinstall = dpu_irq_postinstall,
 	.irq_uninstall   = dpu_core_irq_uninstall,
@@ -1391,6 +1428,7 @@ static int dpu_dev_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	dpu_kms->pdev = pdev;
+	mutex_init(&dpu_kms->usb4_route_lock);
 
 	ret = devm_pm_opp_set_clkname(dev, "core");
 	if (ret)
@@ -1464,6 +1502,7 @@ static int __maybe_unused dpu_runtime_resume(struct device *dev)
 	}
 
 	dpu_vbif_init_memtypes(dpu_kms);
+	dpu_kms_restore_usb4_dp_route(dpu_kms);
 
 	drm_for_each_encoder(encoder, ddev)
 		dpu_encoder_virt_runtime_resume(encoder);

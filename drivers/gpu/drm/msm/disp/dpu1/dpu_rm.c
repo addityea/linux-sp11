@@ -20,7 +20,6 @@
 #include "dpu_encoder.h"
 #include "dpu_trace.h"
 
-
 static inline bool reserved_by_other(uint32_t *res_map, int idx,
 				     uint32_t crtc_id)
 {
@@ -169,7 +168,7 @@ int dpu_rm_init(struct drm_device *dev,
 		const struct dpu_dsc_cfg *dsc = &cat->dsc[i];
 
 		if (cat->mdss_ver->core_major_ver >= 7)
-			hw = dpu_hw_dsc_init_1_2(dev, dsc, mmio);
+			hw = dpu_hw_dsc_init_1_2(dev, dsc, mmio, cat->mdss_ver);
 		else
 			hw = dpu_hw_dsc_init(dev, dsc, mmio, cat->mdss_ver);
 
@@ -1011,7 +1010,6 @@ static void dpu_rm_print_state_helper(struct drm_printer *p,
 	else
 		drm_printf(p, "%d ", mapping);
 }
-
 
 /**
  * dpu_rm_print_state - output the RM private state

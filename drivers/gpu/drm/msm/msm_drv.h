@@ -358,6 +358,19 @@ bool msm_dp_needs_periph_flush(const struct msm_dp *dp_display,
 			       const struct drm_display_mode *mode);
 bool msm_dp_wide_bus_available(const struct msm_dp *dp_display);
 
+/* Extra interface timing the DP driver derives for a compressed stream */
+struct msm_dp_dsc_intf_timing {
+	u32 extra_dto_cycles;	/* data clocks per line, counted from zero */
+	u32 extra_disp_width;	/* clocks added to the active width */
+	u32 pclk_factor;	/* pixels per clock on the interface: 2 or 4 */
+};
+
+struct drm_dsc_config *msm_dp_get_dsc_config(struct msm_dp *dp_display,
+					    struct msm_dp_dsc_intf_timing *timing);
+bool msm_dp_dsc_enabled_for_mode(const struct msm_dp *dp_display,
+				 const struct drm_display_mode *mode);
+void msm_dp_dsc_update_pps(struct msm_dp *dp_display);
+
 #else
 static inline int __init msm_dp_register(void)
 {
@@ -387,6 +400,24 @@ static inline bool msm_dp_needs_periph_flush(const struct msm_dp *dp_display,
 static inline bool msm_dp_wide_bus_available(const struct msm_dp *dp_display)
 {
 	return false;
+}
+
+struct msm_dp_dsc_intf_timing;
+
+static inline struct drm_dsc_config *
+msm_dp_get_dsc_config(struct msm_dp *dp_display, struct msm_dp_dsc_intf_timing *timing)
+{
+	return NULL;
+}
+
+static inline bool msm_dp_dsc_enabled_for_mode(const struct msm_dp *dp_display,
+					       const struct drm_display_mode *mode)
+{
+	return false;
+}
+
+static inline void msm_dp_dsc_update_pps(struct msm_dp *dp_display)
+{
 }
 
 #endif

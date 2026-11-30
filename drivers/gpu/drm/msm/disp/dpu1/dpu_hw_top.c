@@ -22,6 +22,18 @@
 #define TRAFFIC_SHAPER_WR_CLIENT(num)     (0x060 + (num * 4))
 #define TRAFFIC_SHAPER_FIXPOINT_FACTOR    4
 
+#define MDP_DP_USB4_MUX 0x464
+#define MDP_DP_USB4_MUX_DP0_MASK 0x3
+
+void dpu_hw_setup_usb4_dp_route(struct dpu_hw_mdp *mdp, u32 resource)
+{
+	struct dpu_hw_blk_reg_map *c = &mdp->hw;
+	u32 val = DPU_REG_READ(c, MDP_DP_USB4_MUX);
+
+	DPU_REG_WRITE(c, MDP_DP_USB4_MUX,
+		      (val & ~MDP_DP_USB4_MUX_DP0_MASK) | resource);
+}
+
 static void dpu_hw_setup_split_pipe(struct dpu_hw_mdp *mdp,
 		struct split_pipe_cfg *cfg)
 {

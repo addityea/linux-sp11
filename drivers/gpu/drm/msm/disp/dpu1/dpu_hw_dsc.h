@@ -12,6 +12,7 @@
 #define DSC_MODE_SPLIT_PANEL            BIT(0)
 #define DSC_MODE_MULTIPLEX              BIT(1)
 #define DSC_MODE_VIDEO                  BIT(2)
+#define DSC_MODE_4HS_MERGE              BIT(3)
 
 struct dpu_hw_dsc;
 
@@ -37,6 +38,21 @@ struct dpu_hw_dsc_ops {
 			   struct drm_dsc_config *dsc,
 			   u32 mode,
 			   u32 initial_lines);
+
+	/**
+	 * @dsc_config_4hsmerge: configure merging four DSC streams into one
+	 * @hw_dsc: Pointer to dsc context
+	 * @enable: Enable four-stream merging, or clear its configuration
+	 * @mode: dsc topology mode, including DSC_MODE_VIDEO for video mode
+	 * @padding: Bytes to pad a pair of DSC slices to an 8-byte boundary
+	 * @alignment: Additional bytes to align the padded pair to 16 bytes
+	 *
+	 * Available on DPU 9.0 and later. The caller must also configure the
+	 * four-encoder topology and each encoder's slice allocation, and clear
+	 * this configuration before reusing the DSC block for another topology.
+	 */
+	void (*dsc_config_4hsmerge)(struct dpu_hw_dsc *hw_dsc, bool enable,
+				  u32 mode, u32 padding, u32 alignment);
 
 	/**
 	 * @dsc_config_thresh: programs panel thresholds
@@ -73,7 +89,8 @@ struct dpu_hw_dsc *dpu_hw_dsc_init(struct drm_device *dev,
 
 struct dpu_hw_dsc *dpu_hw_dsc_init_1_2(struct drm_device *dev,
 				       const struct dpu_dsc_cfg *cfg,
-				       void __iomem *addr);
+				       void __iomem *addr,
+				       const struct dpu_mdss_version *mdss_ver);
 
 static inline struct dpu_hw_dsc *to_dpu_hw_dsc(struct dpu_hw_blk *hw)
 {
