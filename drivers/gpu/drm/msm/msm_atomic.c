@@ -187,6 +187,9 @@ int msm_atomic_check(struct drm_device *dev, struct drm_atomic_commit *state)
 	struct msm_kms *kms = priv->kms;
 	int ret = 0;
 
+	if (kms && msm_kms_usb4_sleep_blocked(kms))
+		return -EBUSY;
+
 	if (kms && kms->funcs && kms->funcs->check_mode_changed)
 		ret = kms->funcs->check_mode_changed(kms, state);
 	if (ret)

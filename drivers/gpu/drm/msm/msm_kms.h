@@ -23,6 +23,8 @@
  * for constructing the appropriate planes/crtcs/encoders/connectors.
  */
 struct msm_kms_funcs {
+	/* Optional DP-IN routing, including power-domain state restoration. */
+	int (*set_usb4_dp_route)(struct msm_kms *kms, unsigned int resource);
 	/* hw initialization: */
 	int (*hw_init)(struct msm_kms *kms);
 	/* irq handling: */
@@ -138,6 +140,9 @@ struct msm_drm_thread {
 struct msm_kms {
 	const struct msm_kms_funcs *funcs;
 	struct drm_device *dev;
+	/* USB4 owns the saved modeset state until its provider is back. */
+	bool usb4_sleep_owned;
+	struct task_struct *usb4_sleep_task;
 
 	struct hdmi *hdmi;
 
@@ -215,6 +220,9 @@ static inline void msm_kms_destroy(struct msm_kms *kms)
 		for_each_if (drm_crtc_mask(crtc) & (crtc_mask))
 
 int msm_drm_kms_init(struct device *dev, const struct drm_driver *drv);
+bool msm_kms_usb4_sleep_blocked(struct msm_kms *kms);
+int msm_kms_usb4_sleep_prepare(struct drm_device *dev);
+int msm_kms_usb4_sleep_complete(struct drm_device *dev);
 void msm_drm_kms_post_init(struct device *dev);
 void msm_drm_kms_unregister(struct device *dev);
 void msm_drm_kms_uninit(struct device *dev);

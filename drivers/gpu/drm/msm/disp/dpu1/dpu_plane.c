@@ -883,6 +883,9 @@ static int dpu_plane_split(struct drm_plane *plane,
 	u32 num_lm;
 	int stage_id, num_stages;
 
+	/* Rebuild all derived rectangles: a modeset can use fewer mixer pairs. */
+	memset(pstate->pipe_cfg, 0, sizeof(pstate->pipe_cfg));
+
 	max_linewidth = pdpu->catalog->caps->max_linewidth;
 
 	/* In non-virtual plane case, one mixer pair is always needed. */

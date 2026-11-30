@@ -91,6 +91,12 @@ struct dpu_hw_pingpong_ops {
 	 * @setup_dsc: Setup DSC
 	 */
 	int (*setup_dsc)(struct dpu_hw_pingpong *pp);
+
+	/**
+	 * @setup_dsc_swap: configure byte order of the compressed output
+	 */
+	void (*setup_dsc_swap)(struct dpu_hw_pingpong *pp, bool enable);
+
 };
 
 struct dpu_hw_merge_3d;

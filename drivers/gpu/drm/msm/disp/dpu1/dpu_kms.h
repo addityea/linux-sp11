@@ -84,6 +84,11 @@ struct dpu_kms {
 	struct dpu_hw_vbif *hw_vbif;
 	struct dpu_hw_mdp *hw_mdp;
 
+	/* Desired DP-IN route, restored after the MDP power domain resumes. */
+	struct mutex usb4_route_lock;
+	u32 usb4_dp_route;
+	bool usb4_dp_route_valid;
+
 	bool has_danger_ctrl;
 
 	struct platform_device *pdev;

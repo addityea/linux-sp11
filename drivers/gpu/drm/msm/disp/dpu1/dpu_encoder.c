@@ -55,7 +55,7 @@
 #define MAX_PHYS_ENCODERS_PER_VIRTUAL \
 	(MAX_H_TILES_PER_DISPLAY * NUM_PHYS_ENCODER_TYPES)
 
-#define MAX_CHANNELS_PER_ENC 2
+#define MAX_CHANNELS_PER_ENC 4
 #define MAX_CWB_PER_ENC 2
 
 #define IDLE_SHORT_TIMEOUT	1
@@ -650,7 +650,30 @@ struct drm_dsc_config *dpu_encoder_get_dsc_config(struct drm_encoder *drm_enc)
 	if (dpu_enc->disp_info.intf_type == INTF_DSI)
 		return msm_dsi_get_dsc_config(priv->kms->dsi[index]);
 
+	if (dpu_enc->disp_info.intf_type == INTF_DP)
+		return msm_dp_get_dsc_config(priv->kms->dp[index], NULL);
+
 	return NULL;
+}
+
+/**
+ * dpu_encoder_get_dp_dsc_timing - extra interface timing of a compressed DP stream
+ * @drm_enc: Pointer to encoder structure
+ * @timing: filled in when the DP stream is compressed
+ *
+ * Returns: true when the encoder drives a compressed DP stream
+ */
+bool dpu_encoder_get_dp_dsc_timing(struct drm_encoder *drm_enc,
+				   struct msm_dp_dsc_intf_timing *timing)
+{
+	struct msm_drm_private *priv = drm_enc->dev->dev_private;
+	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
+	int index = dpu_enc->disp_info.h_tile_instance[0];
+
+	if (dpu_enc->disp_info.intf_type != INTF_DP)
+		return false;
+
+	return msm_dp_get_dsc_config(priv->kms->dp[index], timing) != NULL;
 }
 
 void dpu_encoder_update_topology(struct drm_encoder *drm_enc,
@@ -661,11 +684,10 @@ void dpu_encoder_update_topology(struct drm_encoder *drm_enc,
 	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
 	struct msm_drm_private *priv = dpu_enc->base.dev->dev_private;
 	struct msm_display_info *disp_info = &dpu_enc->disp_info;
-	struct dpu_kms *dpu_kms = to_dpu_kms(priv->kms);
 	struct drm_connector *connector;
 	struct drm_connector_state *conn_state;
 	struct drm_framebuffer *fb;
-	struct drm_dsc_config *dsc;
+	bool dsc_enabled;
 
 	int i;
 
@@ -673,24 +695,22 @@ void dpu_encoder_update_topology(struct drm_encoder *drm_enc,
 		if (dpu_enc->phys_encs[i])
 			topology->num_intf++;
 
-	dsc = dpu_encoder_get_dsc_config(drm_enc);
+	/*
+	 * DP chooses compression per mode, and only programs it in the
+	 * bridge pre-enable, so ask it about the mode being checked.
+	 */
+	if (disp_info->intf_type == INTF_DP)
+		dsc_enabled = msm_dp_dsc_enabled_for_mode(priv->kms->dp[disp_info->h_tile_instance[0]],
+							  adj_mode);
+	else
+		dsc_enabled = dpu_encoder_get_dsc_config(drm_enc) != NULL;
 
-	/* We only support 2 DSC mode (with 2 LM and 1 INTF) */
-	if (dsc) {
-		/*
-		 * Use 2 DSC encoders, 2 layer mixers and 1 or 2 interfaces
-		 * when Display Stream Compression (DSC) is enabled,
-		 * and when enough DSC blocks are available.
-		 * This is power-optimal and can drive up to (including) 4k
-		 * screens.
-		 */
-		WARN(topology->num_intf > 2,
-		     "DSC topology cannot support more than 2 interfaces\n");
-		if (topology->num_intf >= 2 || dpu_kms->catalog->dsc_count >= 2)
-			topology->num_dsc = 2;
-		else
-			topology->num_dsc = 1;
-	}
+	/*
+	 * Set DSC number as 1 to mark the enabled status, will be adjusted
+	 * in dpu_crtc_get_topology()
+	 */
+	if (dsc_enabled)
+		topology->num_dsc = 1;
 
 	connector = drm_atomic_get_new_connector_for_encoder(state, drm_enc);
 	if (!connector)
@@ -1226,6 +1246,9 @@ static void dpu_encoder_virt_atomic_mode_set(struct drm_encoder *drm_enc,
 		dpu_enc->hw_dsc[i] = to_dpu_hw_dsc(hw_dsc[i]);
 		dsc_mask |= BIT(dpu_enc->hw_dsc[i]->idx - DSC_0);
 	}
+	/* a smaller topology must not inherit encoders from the previous mode */
+	for (i = num_dsc; i < MAX_CHANNELS_PER_ENC; i++)
+		dpu_enc->hw_dsc[i] = NULL;
 
 	dpu_enc->dsc_mask = dsc_mask;
 
@@ -1287,7 +1310,6 @@ static void _dpu_encoder_virt_enable_helper(struct drm_encoder *drm_enc)
 		DPU_ERROR("invalid dpu encoder/master\n");
 		return;
 	}
-
 
 	if (dpu_enc->disp_info.intf_type == INTF_DP &&
 		dpu_enc->cur_master->hw_mdptop &&
@@ -1654,9 +1676,23 @@ static void _dpu_encoder_trigger_flush(struct drm_encoder *drm_enc,
 		return;
 	}
 
-
 	if (extra_flush_bits && ctl->ops.update_pending_flush)
 		ctl->ops.update_pending_flush(ctl, extra_flush_bits);
+
+	/*
+	 * A compressed DP stream carries its PPS with the peripheral flush;
+	 * refresh the packet and request the flush on every frame, as the
+	 * vendor driver does.
+	 */
+	if (dpu_enc->dsc && phys->hw_intf &&
+	    phys->hw_intf->cap->type == INTF_DP &&
+	    ctl->ops.update_pending_flush_periph) {
+		struct msm_drm_private *priv = drm_enc->dev->dev_private;
+		int index = dpu_enc->disp_info.h_tile_instance[0];
+
+		msm_dp_dsc_update_pps(priv->kms->dp[index]);
+		ctl->ops.update_pending_flush_periph(ctl, phys->hw_intf->idx);
+	}
 
 	ctl->ops.trigger_flush(ctl);
 
@@ -1985,6 +2021,69 @@ dpu_encoder_dsc_initial_line_calc(struct drm_dsc_config *dsc,
 	return DIV_ROUND_UP(total_pixels, dsc->slice_width);
 }
 
+/*
+ * Initial line latency for the DSC 1.2 encoders (DPU 7 and later), from the
+ * vendor display driver. The encoder's output buffer and the sub-stream
+ * multiplexer add latency that grows with the slice chunk, so wide slices
+ * need more lines than the DSC 1.1 estimate below allows.
+ */
+static u32
+dpu_encoder_dsc_1_2_initial_line_calc(const struct drm_dsc_config *dsc,
+				      u32 dsc_common_mode,
+				      u32 num_active_ss_per_enc)
+{
+	const int rtl_max_bpc = 10, rtl_output_data_width = 64;
+	const int pipeline_latency = 28;
+	int bpc = dsc->bits_per_component;
+	int bpp = dsc->bits_per_pixel >> 4;
+	bool native_422 = dsc->native_422;
+	bool native_420 = dsc->native_420;
+	bool multiplex = dsc_common_mode & DSC_MODE_MULTIPLEX;
+	bool split_panel = dsc_common_mode & DSC_MODE_SPLIT_PANEL;
+	int max_muxword_size, max_se_size, max_ssm_delay, mux_word_size;
+	int compress_bpp_group, input_ssm_out_latency, rtl_num_components;
+	int ob_data_width, obuf_latency, base_hs_latency, chunk_bits;
+	int output_rate_ratio_complement, output_rate_extra_budget_bits;
+	int multi_hs_extra_budget_bits, multi_hs_extra_latency;
+	int container_slice_width;
+
+	container_slice_width = native_422 ? dsc->slice_width / 2 : dsc->slice_width;
+	max_muxword_size = (rtl_max_bpc >= 12) ? 64 : 48;
+	max_se_size = 4 * (rtl_max_bpc + 1);
+	max_ssm_delay = max_se_size + max_muxword_size - 1;
+	mux_word_size = (bpc >= 12) ? 64 : 48;
+	compress_bpp_group = native_422 ? (2 * bpp) : bpp;
+	input_ssm_out_latency = pipeline_latency +
+		3 * (max_ssm_delay + 2) * num_active_ss_per_enc;
+	rtl_num_components = (native_420 || native_422) ? 4 : 3;
+	if (rtl_num_components == 4)
+		ob_data_width = (rtl_output_data_width >= 2 * max_muxword_size) ?
+			rtl_output_data_width : 2 * rtl_output_data_width;
+	else
+		ob_data_width = (rtl_output_data_width >= max_muxword_size) ?
+			rtl_output_data_width : 2 * rtl_output_data_width;
+	obuf_latency = DIV_ROUND_UP(9 * ob_data_width + mux_word_size,
+				    compress_bpp_group) + 1;
+	base_hs_latency = dsc->initial_xmit_delay + input_ssm_out_latency +
+			  obuf_latency;
+	chunk_bits = 8 * dsc->slice_chunk_size;
+	output_rate_ratio_complement = ob_data_width - compress_bpp_group;
+	output_rate_extra_budget_bits =
+		(output_rate_ratio_complement * chunk_bits) >>
+		((ob_data_width == 128) ? 7 : 6);
+	if (split_panel && multiplex)
+		multi_hs_extra_budget_bits = chunk_bits;
+	else if (num_active_ss_per_enc > 1 && ob_data_width > compress_bpp_group)
+		multi_hs_extra_budget_bits = chunk_bits;
+	else
+		multi_hs_extra_budget_bits = output_rate_extra_budget_bits;
+	multi_hs_extra_latency = DIV_ROUND_UP(multi_hs_extra_budget_bits,
+					      compress_bpp_group);
+
+	return DIV_ROUND_UP(base_hs_latency + multi_hs_extra_latency,
+			    container_slice_width);
+}
+
 static void dpu_encoder_dsc_pipe_cfg(struct dpu_hw_ctl *ctl,
 				     struct dpu_hw_dsc *hw_dsc,
 				     struct dpu_hw_pingpong *hw_pp,
@@ -2001,6 +2100,9 @@ static void dpu_encoder_dsc_pipe_cfg(struct dpu_hw_ctl *ctl,
 	if (hw_pp->ops.setup_dsc)
 		hw_pp->ops.setup_dsc(hw_pp);
 
+	if (hw_pp->ops.setup_dsc_swap)
+		hw_pp->ops.setup_dsc_swap(hw_pp, false);
+
 	if (hw_dsc->ops.dsc_bind_pingpong_blk)
 		hw_dsc->ops.dsc_bind_pingpong_blk(hw_dsc, hw_pp->idx);
 
@@ -2015,14 +2117,18 @@ static void dpu_encoder_prep_dsc(struct dpu_encoder_virt *dpu_enc,
 				 struct drm_dsc_config *dsc)
 {
 	struct dpu_encoder_phys *enc_master = dpu_enc->cur_master;
+	struct dpu_kms *dpu_kms = enc_master->dpu_kms;
 	struct dpu_hw_ctl *ctl = enc_master->hw_ctl;
 	struct dpu_hw_dsc *hw_dsc[MAX_CHANNELS_PER_ENC];
 	struct dpu_hw_pingpong *hw_pp[MAX_CHANNELS_PER_ENC];
+	struct drm_dsc_config dsc_half;
 	int this_frame_slices;
 	int intf_ip_w, enc_ip_w;
 	int dsc_common_mode;
 	int pic_width;
 	u32 initial_lines;
+	u32 padding = 0, alignment = 0;
+	bool dsc_merge, dsc_4hs_merge;
 	int num_dsc = 0;
 	int i;
 
@@ -2038,23 +2144,76 @@ static void dpu_encoder_prep_dsc(struct dpu_encoder_virt *dpu_enc,
 
 	pic_width = dsc->pic_width;
 
+	dsc_merge = dpu_encoder_use_dsc_merge(enc_master->parent);
+	/* four merged encoders: two pairs, each compressing half the picture */
+	dsc_4hs_merge = dsc_merge && num_dsc == 4;
+
 	dsc_common_mode = 0;
 	if (num_dsc > 1)
 		dsc_common_mode |= DSC_MODE_SPLIT_PANEL;
-	if (dpu_encoder_use_dsc_merge(enc_master->parent))
+	if (dsc_merge)
 		dsc_common_mode |= DSC_MODE_MULTIPLEX;
+	if (dsc_4hs_merge)
+		dsc_common_mode |= DSC_MODE_4HS_MERGE;
 	if (enc_master->intf_mode == INTF_MODE_VIDEO)
 		dsc_common_mode |= DSC_MODE_VIDEO;
 
 	this_frame_slices = pic_width / dsc->slice_width;
 	intf_ip_w = this_frame_slices * dsc->slice_width;
 
-	enc_ip_w = intf_ip_w / num_dsc;
-	initial_lines = dpu_encoder_dsc_initial_line_calc(dsc, enc_ip_w);
+	/*
+	 * Merged encoders share the stream, so each takes half of the
+	 * interface width; the initial line delay follows that split.
+	 */
+	if (dsc_merge)
+		enc_ip_w = intf_ip_w / 2;
+	else
+		enc_ip_w = intf_ip_w / num_dsc;
 
-	for (i = 0; i < num_dsc; i++)
+	if (dpu_kms->catalog->mdss_ver->core_major_ver >= 7) {
+		u32 ss_per_enc = dsc->slice_count;
+
+		if (dsc_4hs_merge)
+			ss_per_enc /= 4;
+		else if (dsc_merge)
+			ss_per_enc /= 2;
+		initial_lines = dpu_encoder_dsc_1_2_initial_line_calc(dsc, dsc_common_mode,
+								      max(ss_per_enc, 1U));
+	} else {
+		initial_lines = dpu_encoder_dsc_initial_line_calc(dsc, enc_ip_w);
+	}
+
+	if (dsc_4hs_merge) {
+		u32 pair_bytes = 2 * dsc->slice_chunk_size;
+
+		/*
+		 * Each pair operates on half the picture. The merged output
+		 * of a pair is padded to 8 bytes and then aligned to 16.
+		 */
+		dsc_half = *dsc;
+		dsc_half.pic_width = pic_width / 2;
+		dsc = &dsc_half;
+
+		if (pair_bytes % 8)
+			padding = 8 - pair_bytes % 8;
+		if ((pair_bytes + padding) % 16)
+			alignment = 16 - (pair_bytes + padding) % 16;
+	}
+
+	DPU_DEBUG("enc%d dsc: %d encoders mode 0x%x pic %ux%u slices %u of %u initial_lines %u padding %u alignment %u\n",
+		  DRMID(&dpu_enc->base), num_dsc, dsc_common_mode, dsc->pic_width, dsc->pic_height,
+		      dsc->slice_count, dsc->slice_width, initial_lines,
+		      padding, alignment);
+
+	for (i = 0; i < num_dsc; i++) {
 		dpu_encoder_dsc_pipe_cfg(ctl, hw_dsc[i], hw_pp[i],
 					 dsc, dsc_common_mode, initial_lines);
+
+		if (hw_dsc[i]->ops.dsc_config_4hsmerge)
+			hw_dsc[i]->ops.dsc_config_4hsmerge(hw_dsc[i], dsc_4hs_merge,
+							   dsc_common_mode,
+							   padding, alignment);
+	}
 }
 
 /**
@@ -2177,8 +2336,8 @@ static void dpu_encoder_helper_reset_mixers(struct dpu_encoder_phys *phys_enc)
 {
 	int i, num_lm;
 	struct dpu_global_state *global_state;
-	struct dpu_hw_blk *hw_lm[2];
-	struct dpu_hw_mixer *hw_mixer[2];
+	struct dpu_hw_blk *hw_lm[MAX_CHANNELS_PER_ENC];
+	struct dpu_hw_mixer *hw_mixer[MAX_CHANNELS_PER_ENC];
 	struct dpu_hw_ctl *ctl = phys_enc->hw_ctl;
 
 	/* reset all mixers for this encoder */
@@ -2219,6 +2378,9 @@ static void dpu_encoder_dsc_pipe_clr(struct dpu_hw_ctl *ctl,
 {
 	if (hw_dsc->ops.dsc_disable)
 		hw_dsc->ops.dsc_disable(hw_dsc);
+
+	if (hw_dsc->ops.dsc_config_4hsmerge)
+		hw_dsc->ops.dsc_config_4hsmerge(hw_dsc, false, 0, 0, 0);
 
 	if (hw_pp->ops.disable_dsc)
 		hw_pp->ops.disable_dsc(hw_pp);
@@ -2545,7 +2707,6 @@ static int dpu_encoder_virt_add_phys_encs(
 			  dpu_enc->num_phys_encs);
 		return -EINVAL;
 	}
-
 
 	if (disp_info->intf_type == INTF_WB) {
 		enc = dpu_encoder_phys_wb_init(dev, params);
