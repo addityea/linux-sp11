@@ -19,6 +19,7 @@
 #include "../host/xhci-caps.h"
 #include "../host/xhci-plat.h"
 #include "core.h"
+#include "io.h"
 
 #define XHCI_HCSPARAMS1		0x4
 #define XHCI_PORTSC_BASE	0x400
@@ -78,6 +79,27 @@ static void dwc3_xhci_plat_start(struct usb_hcd *hcd)
 	dwc3_enable_susphy(dwc, true);
 }
 
+/*
+ * A SuperSpeed port whose CIO block is enabled carries a USB3 link tunneled
+ * over USB4 (the USB4 router owns the wire). The register block exists on
+ * CIO-capable DWC31 cores only; the "usb4-host-interface" property marks
+ * controllers whose ports can be tunneled.
+ */
+static enum usb_link_tunnel_mode dwc3_xhci_tunnel_mode(struct usb_hcd *hcd,
+						       unsigned int port)
+{
+	struct platform_device *pdev = to_platform_device(hcd->self.controller);
+	struct dwc3 *dwc = dev_get_drvdata(pdev->dev.parent);
+	u32 reg;
+
+	/* The CIO block exists on DWC31 cores only (191A and later). */
+	if (!DWC3_IP_IS(DWC31) || DWC3_VER_IS_PRIOR(DWC31, 190A))
+		return USB_LINK_UNKNOWN;
+
+	reg = dwc3_readl(dwc, DWC3_CIOCTRL(port));
+	return (reg & DWC3_CIOCTRL_CIO_EN) ? USB_LINK_TUNNELED : USB_LINK_NATIVE;
+}
+
 static const struct xhci_plat_priv dwc3_xhci_plat_quirk = {
 	.plat_start = dwc3_xhci_plat_start,
 };
@@ -130,10 +152,15 @@ out:
 
 int dwc3_host_init(struct dwc3 *dwc)
 {
-	struct property_entry	props[6];
+	struct xhci_plat_priv	xhci_priv = dwc3_xhci_plat_quirk;
+	struct property_entry	props[8];
 	struct platform_device	*xhci;
 	int			ret, irq;
 	int			prop_idx = 0;
+
+	ret = dwc3_pre_host_init(dwc);
+	if (ret)
+		return ret;
 
 	/*
 	 * Some platforms need to power off all Root hub ports immediately after DWC3 set to host
@@ -168,6 +195,9 @@ int dwc3_host_init(struct dwc3 *dwc)
 
 	props[prop_idx++] = PROPERTY_ENTRY_BOOL("write-64-hi-lo-quirk");
 
+	if (dwc->xhci_skip_phy_init)
+		props[prop_idx++] = PROPERTY_ENTRY_BOOL("xhci-skip-phy-init-quirk");
+
 	if (dwc->usb3_lpm_capable)
 		props[prop_idx++] = PROPERTY_ENTRY_BOOL("usb3-lpm-capable");
 
@@ -197,7 +227,10 @@ int dwc3_host_init(struct dwc3 *dwc)
 		}
 	}
 
-	ret = platform_device_add_data(xhci, &dwc3_xhci_plat_quirk,
+	if (device_property_present(dwc->dev, "usb4-host-interface"))
+		xhci_priv.tunnel_mode = dwc3_xhci_tunnel_mode;
+
+	ret = platform_device_add_data(xhci, &xhci_priv,
 				       sizeof(struct xhci_plat_priv));
 	if (ret)
 		goto err;

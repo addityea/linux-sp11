@@ -140,6 +140,7 @@ struct pmic_glink_altmode {
 	struct device *dev;
 
 	unsigned int owner_id;
+	u32 pan_en_arg;
 
 	/* To synchronize WRITE_REQ acks */
 	struct mutex lock;
@@ -222,8 +223,24 @@ static void pmic_glink_altmode_enable_tbt(struct pmic_glink_altmode *altmode,
 {
 	struct usbc_sc8280x_tbt_data *tbt = &port->tbt_data;
 	struct typec_thunderbolt_data tbt_data = {};
-	u32 cable_speed;
+	u32 cable_speed, cable_flags = 0;
 	int ret;
+
+	/* PAN cable types use the same encoding as Enter_USB. */
+	switch (tbt->cable_type) {
+	case EUDO_CABLE_TYPE_PASSIVE:
+	case EUDO_CABLE_TYPE_RE_DRIVER:
+		break;
+	case EUDO_CABLE_TYPE_RE_TIMER:
+		cable_flags = TBT_CABLE_RETIMER;
+		break;
+	case EUDO_CABLE_TYPE_OPTICAL:
+		cable_flags = TBT_CABLE_OPTICAL;
+		break;
+	default:
+		dev_err(altmode->dev, "Invalid TBT3 cable type: %u\n", tbt->cable_type);
+		return;
+	}
 
 	/* Device Discover Mode VDO */
 	tbt_data.device_mode = TBT_MODE;
@@ -237,15 +254,13 @@ static void pmic_glink_altmode_enable_tbt(struct pmic_glink_altmode *altmode,
 	} else if (tbt->usb_speed == 1) {
 		cable_speed = TBT_CABLE_10_AND_20GBPS;
 	} else {
-		dev_err(altmode->dev,
-			"Got illegal TBT3 cable speed value (%u), falling back to passive\n",
-			tbt->usb_speed);
-		cable_speed = TBT_CABLE_USB3_PASSIVE;
+		dev_err(altmode->dev, "Invalid TBT3 cable speed: %u\n", tbt->usb_speed);
+		return;
 	}
 	tbt_data.cable_mode |= TBT_SET_CABLE_SPEED(cable_speed);
 
-	if (tbt->cable_type) {
-		tbt_data.cable_mode |= TBT_CABLE_ACTIVE_PASSIVE;
+	if (tbt->cable_type != EUDO_CABLE_TYPE_PASSIVE) {
+		tbt_data.cable_mode |= TBT_CABLE_ACTIVE_PASSIVE | cable_flags;
 		tbt_data.cable_mode |= TBT_SET_CABLE_ROUNDED(tbt->rounded_cable);
 	}
 
@@ -253,8 +268,8 @@ static void pmic_glink_altmode_enable_tbt(struct pmic_glink_altmode *altmode,
 	tbt_data.enter_vdo |= TBT_MODE;
 	tbt_data.enter_vdo |= TBT_ENTER_MODE_CABLE_SPEED(cable_speed);
 
-	if (tbt->cable_type) {
-		tbt_data.enter_vdo |= TBT_CABLE_ACTIVE_PASSIVE;
+	if (tbt->cable_type != EUDO_CABLE_TYPE_PASSIVE) {
+		tbt_data.enter_vdo |= TBT_ENTER_MODE_ACTIVE_CABLE | cable_flags;
 		tbt_data.enter_vdo |= TBT_SET_CABLE_ROUNDED(tbt->rounded_cable);
 	}
 
@@ -289,9 +304,13 @@ static void pmic_glink_altmode_enable_usb4(struct pmic_glink_altmode *altmode,
 	} else if (tbt->usb_speed == 1) {
 		data.eudo |= FIELD_PREP(EUDO_CABLE_SPEED_MASK, EUDO_CABLE_SPEED_USB4_GEN3);
 	} else {
-		pr_err("Got illegal USB4 cable speed value (%u), falling back to G2\n",
-		       tbt->usb_speed);
-		data.eudo |= FIELD_PREP(EUDO_CABLE_SPEED_MASK, EUDO_CABLE_SPEED_USB4_GEN2);
+		dev_err(altmode->dev, "Invalid USB4 cable speed: %u\n", tbt->usb_speed);
+		return;
+	}
+
+	if (tbt->cable_type > EUDO_CABLE_TYPE_OPTICAL) {
+		dev_err(altmode->dev, "Invalid USB4 cable type: %u\n", tbt->cable_type);
+		return;
 	}
 
 	data.eudo |= FIELD_PREP(EUDO_CABLE_TYPE_MASK, tbt->cable_type);
@@ -476,7 +495,7 @@ static void pmic_glink_altmode_sc8280xp_notify(struct pmic_glink_altmode *altmod
 	const struct usbc_sc8280x_tbt_data *tbt;
 	const struct usbc_sc8280x_dp_data *dp;
 	const struct usbc_notify *notify;
-	u8 orientation;
+	u8 orientation, version, mux_ctrl, reset;
 	u8 port;
 
 	if (len != sizeof(*notify)) {
@@ -488,7 +507,22 @@ static void pmic_glink_altmode_sc8280xp_notify(struct pmic_glink_altmode *altmod
 	notify = data;
 
 	port = notify->port_idx;
-	orientation = notify->orientation;
+	/*
+	 * V2 pin-assignment notifications (PAN_EN argument with version 1) pack
+	 * a protocol version into bits 5-7 of the orientation byte and a reset
+	 * request into bits 5-7 of the mux byte; the DSDT's PBUF layout (BORI,
+	 * BVER, BMUX, BRST) documents the fields. Mask them off so a V2 message
+	 * does not read as an unknown orientation.
+	 */
+	orientation = notify->orientation & 0x3;
+	version = notify->orientation >> 5;
+	mux_ctrl = notify->mux_ctrl & 0xf;
+	reset = notify->mux_ctrl >> 5;
+
+	dev_dbg(altmode->dev,
+		"PAN port %u orientation %u version %u mux %u reset %u vid %#x svid %#x ext %*ph\n",
+		port, orientation, version, mux_ctrl, reset, le16_to_cpu(notify->vid),
+		svid, (int)sizeof(notify->extended_data), &notify->extended_data);
 
 	if (port >= ARRAY_SIZE(altmode->ports) || !altmode->ports[port].altmode) {
 		dev_dbg(altmode->dev, "notification on undefined port %d\n", port);
@@ -498,7 +532,7 @@ static void pmic_glink_altmode_sc8280xp_notify(struct pmic_glink_altmode *altmod
 	alt_port = &altmode->ports[port];
 	alt_port->orientation = pmic_glink_altmode_orientation(orientation);
 	alt_port->svid = svid;
-	alt_port->mux_ctrl = notify->mux_ctrl;
+	alt_port->mux_ctrl = mux_ctrl;
 
 	if (svid == USB_TYPEC_DP_SID) {
 		dp = &notify->extended_data.dp;
@@ -604,6 +638,9 @@ static int pmic_glink_altmode_probe(struct auxiliary_device *adev,
 		altmode->owner_id = (unsigned long)match->data;
 	else
 		altmode->owner_id = PMIC_GLINK_OWNER_USBC_PAN;
+
+	if (of_device_is_compatible(dev->parent->of_node, "qcom,glymur-pmic-glink"))
+		altmode->pan_en_arg = ALTMODE_PAN_EN_V2_ARG;
 
 	INIT_WORK(&altmode->enable_work, pmic_glink_altmode_enable_worker);
 	init_completion(&altmode->pan_ack);
