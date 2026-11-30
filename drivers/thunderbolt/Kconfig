@@ -88,7 +88,7 @@ config USB4_STREAM
 
 config USB4_QCOM
 	bool "Qualcomm Glymur USB4 host router (bring-up)"
-	depends on OF && QCOM_SMEM && CLK_GLYMUR_GCC && PINCTRL && MFD_SYSCON
+	depends on OF && QCOM_SMEM && (CLK_GLYMUR_GCC || CLK_X1E80100_GCC) && PINCTRL && MFD_SYSCON
 	depends on ARCH_QCOM || COMPILE_TEST
 	depends on DRM_MSM
 	select DRM_DISPLAY_HELPER
