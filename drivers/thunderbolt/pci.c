@@ -14,6 +14,7 @@
 #include <linux/interrupt.h>
 #include <linux/iommu.h>
 #include <linux/module.h>
+#include <linux/platform_device.h>
 #include <linux/delay.h>
 #include <linux/property.h>
 #include <linux/string_helpers.h>
@@ -482,6 +483,10 @@ static int nhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	nhi_pci_check_quirks(nhi_pci);
 	nhi_pci_check_iommu(nhi_pci);
 
+	res = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(64));
+	if (res)
+		return dev_err_probe(dev, res, "failed to set DMA mask\n");
+
 	pci_set_master(pdev);
 
 	res = nhi_probe(nhi);
@@ -648,12 +653,28 @@ static int __init nhi_init(void)
 	if (ret)
 		goto err_domain;
 
-	ret = qcom_usb4_hr_register();
+#if IS_ENABLED(CONFIG_USB4_QCOM)
+	ret = platform_driver_register(&qcom_usb4_dp_driver);
 	if (ret)
 		goto err_pci;
+	ret = platform_driver_register(&qcom_usb4_host_driver);
+	if (ret) {
+		platform_driver_unregister(&qcom_usb4_dp_driver);
+		goto err_pci;
+	}
+#endif
+
+	ret = qcom_usb4_hr_register();
+	if (ret)
+		goto err_qcom;
 
 	return 0;
 
+err_qcom:
+#if IS_ENABLED(CONFIG_USB4_QCOM)
+	platform_driver_unregister(&qcom_usb4_host_driver);
+	platform_driver_unregister(&qcom_usb4_dp_driver);
+#endif
 err_pci:
 	pci_unregister_driver(&nhi_driver);
 err_domain:
@@ -664,6 +685,10 @@ err_domain:
 static void __exit nhi_unload(void)
 {
 	qcom_usb4_hr_unregister();
+#if IS_ENABLED(CONFIG_USB4_QCOM)
+	platform_driver_unregister(&qcom_usb4_host_driver);
+	platform_driver_unregister(&qcom_usb4_dp_driver);
+#endif
 	pci_unregister_driver(&nhi_driver);
 	tb_domain_exit();
 }
