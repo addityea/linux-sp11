@@ -511,6 +511,10 @@ static void pmic_glink_altmode_sc8280xp_notify(struct pmic_glink_altmode *altmod
 		tbt = &notify->extended_data.tbt;
 
 		alt_port->tbt_data = *tbt;
+		dev_info(altmode->dev,
+			 "sp11: tunnel payload svid %#x orientation %u speed %u cable %u\n",
+			 svid, alt_port->orientation, tbt->usb_speed,
+			 tbt->cable_type);
 	}
 
 	queue_work(system_freezable_wq, &alt_port->work);

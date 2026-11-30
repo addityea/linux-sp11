@@ -734,6 +734,27 @@ ucsi_register_altmodes_nvidia(struct ucsi_connector *con, u8 recipient)
 	return 0;
 }
 
+static void pmic_glink_ucsi_enable_tbt_cam(struct ucsi_connector *con,
+					   int am_index)
+{
+	u64 command;
+	int ret;
+
+	/* Release whatever CAM the firmware picked (DP fallback). */
+	command = UCSI_SET_NEW_CAM | UCSI_CONNECTOR_NUMBER(con->num) |
+		  UCSI_SET_NEW_CAM_SET_AM(0);
+	ret = ucsi_send_command(con->ucsi, command, NULL, 0);
+	dev_info(&con->dev, "sp11 tbt-quirk: CAM clear %d\n", ret);
+
+	/* Ask for the partner Thunderbolt mode; VDO 0 (PD Discover not
+	 * round-tripped by us; firmware owns the PD state machine). */
+	command = UCSI_SET_NEW_CAM | UCSI_CONNECTOR_NUMBER(con->num) |
+		  UCSI_SET_NEW_CAM_SET_AM(am_index) | (1ULL << 23);
+	ret = ucsi_send_command(con->ucsi, command, NULL, 0);
+	dev_info(&con->dev, "sp11 tbt-quirk: SET_NEW_CAM am=%d %d\n",
+		 am_index, ret);
+}
+
 static int ucsi_register_altmodes(struct ucsi_connector *con, u8 recipient)
 {
 	int max_altmodes = UCSI_MAX_ALTMODES;
@@ -745,6 +766,7 @@ static int ucsi_register_altmodes(struct ucsi_connector *con, u8 recipient)
 	int len;
 	int j;
 	int i;
+	int tbt_am_index = -1;
 
 	if (!(con->ucsi->cap.features & UCSI_CAP_ALT_MODE_DETAILS))
 		return 0;
@@ -799,11 +821,28 @@ static int ucsi_register_altmodes(struct ucsi_connector *con, u8 recipient)
 			desc.mode_selection = con->ucsi->ops->add_partner_altmodes &&
 					!con->typec_cap.no_mode_control;
 
+			if (recipient == UCSI_RECIPIENT_SOP &&
+			    alt[j].svid == USB_TYPEC_TBT_SID)
+				tbt_am_index = i - num + j;
+
 			ret = ucsi_register_altmode(con, &desc, recipient);
 			if (ret)
 				return ret;
 		}
 	}
+
+	/*
+	 * sp11 vendor quirk: the Qualcomm PMIC firmware defaults a TBT-capable
+	 * dock to the DP fallback CAM and never asks the host, but the Belkin
+	 * class of docks only asserts HPD once Thunderbolt CAM is entered.
+	 * Nudge the firmware onto the partner Thunderbolt mode once, after
+	 * partner altmodes are registered. Gated by ucsi_glink force_tbt.
+	 */
+	if (recipient == UCSI_RECIPIENT_SOP && con->ucsi->vendor_force_tbt &&
+	    tbt_am_index >= 0)
+		pmic_glink_ucsi_enable_tbt_cam(con,
+			con->ucsi->vendor_tbt_am_override >= 0 ?
+			con->ucsi->vendor_tbt_am_override : tbt_am_index);
 
 	return 0;
 }
