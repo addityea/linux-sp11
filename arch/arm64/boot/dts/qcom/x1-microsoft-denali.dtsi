@@ -86,9 +86,18 @@
 
 				port@1 {
 					reg = <1>;
+					#address-cells = <1>;
+					#size-cells = <0>;
 
-					pmic_glink_ss0_ss_in: endpoint {
+					pmic_glink_ss0_ss_in: endpoint@0 {
+						reg = <0>;
 						remote-endpoint = <&retimer_ss0_ss_out>;
+					};
+
+					/* USB4 host router 0 takes tunnelling requests for this port. */
+					pmic_glink_usb4_in: endpoint@1 {
+						reg = <1>;
+						remote-endpoint = <&usb4_0_typec_out>;
 					};
 				};
 
@@ -1489,6 +1498,52 @@
 	gpio-reserved-ranges = <44 4>, /* SPI (TPM) */
 			       <238 1>; /* UFS Reset */
 
+	/*
+	 * USB4 router 0 sideband pads, in the captured startup order:
+	 * prepare states before the router reset, active states after it.
+	 * X1E80100 TLMM: gpio163 = usb0_sbrx, gpio164/165 = usb0_sbtx.
+	 */
+	usb4_0_sbrx_prepare: usb4-0-sbrx-prepare-state {
+		pins = "gpio163";
+		function = "gpio";
+		bias-pull-down;
+		output-disable;
+	};
+
+	usb4_0_sbtx_b_prepare: usb4-0-sbtx-b-prepare-state {
+		pins = "gpio165";
+		drive-strength = <10>;
+		output-high;
+	};
+
+	usb4_0_sbtx_a_prepare: usb4-0-sbtx-a-prepare-state {
+		pins = "gpio164";
+		function = "gpio";
+		drive-strength = <10>;
+		bias-pull-down;
+		output-low;
+	};
+
+	usb4_0_sbrx_active: usb4-0-sbrx-active-state {
+		pins = "gpio163";
+		function = "usb0_sbrx";
+		bias-disable;
+		output-disable;
+	};
+
+	usb4_0_sbtx_b_active: usb4-0-sbtx-b-active-state {
+		pins = "gpio165";
+		function = "usb0_sbtx";
+		drive-strength = <10>;
+	};
+
+	usb4_0_sbtx_a_active: usb4-0-sbtx-a-active-state {
+		pins = "gpio164";
+		function = "usb0_sbtx";
+		bias-pull-up;
+		output-disable;
+	};
+
 	hall_int_n_default: hall-int-n-state {
 		pins = "gpio2";
 		function = "gpio";
@@ -1724,6 +1779,9 @@
 &usb_1_ss0 {
 	dr_mode = "host";
 
+	/* SuperSpeed port can be tunneled through USB4 router 0. */
+	usb4-host-interface = <&usb4_0>;
+
 	status = "okay";
 };
 
@@ -1898,6 +1956,91 @@
 
 		port {
 			usb4_0_mode_in: endpoint {
+			};
+		};
+
+		/*
+		 * arch1-27+: superseded by the Glymur-line frontend node
+		 * usb4_0 below (full MCU bring-up, NHI adapter, Type-C
+		 * glue). Keep the description for reference/diagnostics;
+		 * the two drivers must not own the same MMIO at once.
+		 */
+		status = "disabled";
+	};
+
+	/*
+	 * USB4 host router 0 (bottom-left Type-C port, display-adjacent),
+	 * Glymur-style frontend (drivers/thunderbolt/qcom-usb4-*.c).
+	 * X1E80100 adaptations vs the Glymur/SL8 template: "nhi" irq = ring
+	 * GSI 504 (SPI 472), "mcu" = UC GSI 287 (SPI 255, edge, SharedAndWake
+	 * per the aarch64-laptops DSDT); no UC_HRR clock (not modelled in
+	 * gcc-x1e80100); "phy" reset = GCC_USB4PHY_PHY_PRIM_BCR (x1e naming,
+	 * no _0_); interconnect path is the south ANOC branch used by the
+	 * old usb4_router0 node; firmware is the CAB-derived image already
+	 * on the tablet at /usr/lib/firmware/qcom/x1e80100/.
+	 */
+	usb4_0: usb4@15600000 {
+		compatible = "qcom,x1e80100-usb4";
+		reg = <0x0 0x15600000 0x0 0x100000>;
+
+		interrupts = <GIC_SPI 472 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 255 IRQ_TYPE_EDGE_RISING>;
+		interrupt-names = "nhi", "mcu";
+
+		clocks = <&gcc GCC_CFG_NOC_USB_ANOC_AHB_CLK>,
+			 <&gcc GCC_CFG_NOC_USB_ANOC_SOUTH_AHB_CLK>,
+			 <&gcc GCC_AGGRE_USB4_0_AXI_CLK>,
+			 <&gcc GCC_USB4_0_CFG_AHB_CLK>,
+			 <&gcc GCC_USB4_0_MASTER_CLK>,
+			 <&gcc GCC_USB4_0_SB_IF_CLK>,
+			 <&gcc GCC_USB4_0_TMU_CLK>,
+			 <&gcc GCC_USB4_0_SYS_CLK>,
+			 <&gcc GCC_USB4_0_DP0_CLK>,
+			 <&gcc GCC_USB4_0_DP1_CLK>,
+			 <&gcc GCC_USB4_0_PHY_PCIE_PIPE_CLK>,
+			 <&gcc GCC_USB4_0_PHY_USB_PIPE_CLK>;
+		assigned-clocks = <&gcc GCC_USB4_0_MASTER_CLK_SRC>,
+				  <&gcc GCC_USB4_0_TMU_CLK_SRC>;
+		assigned-clock-rates = <355333500>, <250000000>;
+
+		resets = <&gcc GCC_USB4_0_BCR>,
+			 <&gcc GCC_USB4PHY_PHY_PRIM_BCR>,
+			 <&gcc GCC_USB4_0_DP0_PHY_PRIM_BCR>;
+		reset-names = "router", "phy", "dp";
+
+		power-domains = <&gcc GCC_USB4_0_GDSC>;
+		required-opps = <&rpmhpd_opp_nom>;
+
+		interconnects = <&usb_south_anoc MASTER_USB4_0 QCOM_ICC_TAG_ALWAYS
+				 &mc_virt SLAVE_EBI1 QCOM_ICC_TAG_ALWAYS>,
+				<&gem_noc MASTER_APPSS_PROC QCOM_ICC_TAG_ACTIVE_ONLY
+				 &config_noc SLAVE_USB4_0 QCOM_ICC_TAG_ACTIVE_ONLY>;
+		interconnect-names = "usb4-ddr", "apps-usb";
+
+		iommus = <&apps_smmu 0x1440 0x0>;
+
+		phys = <&usb_1_ss0_qmpphy QMP_USB43DP_USB4_PHY>;
+		phy-names = "usb4";
+
+		pinctrl-names = "rx-prepare", "txb-prepare", "txa-prepare",
+				"rx-active", "txb-active", "txa-active";
+		pinctrl-0 = <&usb4_0_sbrx_prepare>;
+		pinctrl-1 = <&usb4_0_sbtx_b_prepare>;
+		pinctrl-2 = <&usb4_0_sbtx_a_prepare>;
+		pinctrl-3 = <&usb4_0_sbrx_active>;
+		pinctrl-4 = <&usb4_0_sbtx_b_active>;
+		pinctrl-5 = <&usb4_0_sbtx_a_active>;
+
+		qcom,tcsr = <&tcsr>;
+		qcom,router-index = <0>;
+		firmware-name = "qcom/x1e80100/usb4-router-legacy.bin";
+
+		mode-switch;
+		orientation-switch;
+
+		port {
+			usb4_0_typec_out: endpoint {
+				remote-endpoint = <&pmic_glink_usb4_in>;
 			};
 		};
 	};
