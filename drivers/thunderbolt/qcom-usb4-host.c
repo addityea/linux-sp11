@@ -1305,3 +1305,7 @@ static void __exit qcom_usb4_exit(void)
 
 module_init(qcom_usb4_init);
 module_exit(qcom_usb4_exit);
+
+MODULE_AUTHOR("Apicube AB");
+MODULE_DESCRIPTION("Qualcomm X1E (Glymur) USB4 host router frontend");
+MODULE_LICENSE("GPL");
