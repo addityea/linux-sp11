@@ -653,28 +653,12 @@ static int __init nhi_init(void)
 	if (ret)
 		goto err_domain;
 
-#if IS_ENABLED(CONFIG_USB4_QCOM)
-	ret = platform_driver_register(&qcom_usb4_dp_driver);
-	if (ret)
-		goto err_pci;
-	ret = platform_driver_register(&qcom_usb4_host_driver);
-	if (ret) {
-		platform_driver_unregister(&qcom_usb4_dp_driver);
-		goto err_pci;
-	}
-#endif
-
 	ret = qcom_usb4_hr_register();
 	if (ret)
-		goto err_qcom;
+		goto err_pci;
 
 	return 0;
 
-err_qcom:
-#if IS_ENABLED(CONFIG_USB4_QCOM)
-	platform_driver_unregister(&qcom_usb4_host_driver);
-	platform_driver_unregister(&qcom_usb4_dp_driver);
-#endif
 err_pci:
 	pci_unregister_driver(&nhi_driver);
 err_domain:
@@ -685,10 +669,6 @@ err_domain:
 static void __exit nhi_unload(void)
 {
 	qcom_usb4_hr_unregister();
-#if IS_ENABLED(CONFIG_USB4_QCOM)
-	platform_driver_unregister(&qcom_usb4_host_driver);
-	platform_driver_unregister(&qcom_usb4_dp_driver);
-#endif
 	pci_unregister_driver(&nhi_driver);
 	tb_domain_exit();
 }
