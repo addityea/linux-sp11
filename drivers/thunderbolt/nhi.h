@@ -31,6 +31,7 @@ int nhi_mailbox_cmd(struct tb_nhi *nhi, enum nhi_mailbox_cmd cmd, u32 data);
 enum nhi_fw_mode nhi_mailbox_mode(struct tb_nhi *nhi);
 void nhi_enable_int_throttling(struct tb_nhi *nhi);
 void nhi_disable_interrupts(struct tb_nhi *nhi);
+bool nhi_handle_interrupt(struct tb_nhi *nhi, unsigned int cause);
 void nhi_interrupt_work(struct work_struct *work);
 irqreturn_t nhi_msi(int irq, void *data);
 irqreturn_t ring_msix(int irq, void *data);
@@ -38,6 +39,12 @@ int nhi_probe(struct tb_nhi *nhi);
 void nhi_remove(struct tb_nhi *nhi);
 void nhi_shutdown(struct tb_nhi *nhi);
 extern const struct dev_pm_ops nhi_pm_ops;
+
+#if IS_ENABLED(CONFIG_USB4_QCOM)
+struct platform_driver;
+extern struct platform_driver qcom_usb4_host_driver;
+extern struct platform_driver qcom_usb4_dp_driver;
+#endif
 
 /**
  * struct tb_nhi_ops - NHI specific optional operations
@@ -69,6 +76,20 @@ struct tb_nhi_ops {
 	void (*release_ring_irq)(struct tb_ring *ring);
 	bool (*is_present)(struct tb_nhi *nhi);
 	int (*init_interrupts)(struct tb_nhi *nhi);
+	/*
+	 * @disable_interrupts: Optional controller-wide interrupt mask/clear
+	 * transport. Called during init (before @init_interrupts) and shutdown
+	 * without the NHI lock held. The caller must keep MMIO accessible and
+	 * serialize against interrupt rearming. Does not release IRQs or drain
+	 * work.
+	 * @ring_interrupt_mask: Optional per-cause mask/unmask transport. Used
+	 * for ring activation, stop and polling; %true masks, %false unmasks.
+	 * Called with the NHI lock held and must not sleep. Does not configure
+	 * vectors, acknowledge status or replace controller-wide IRQ shutdown.
+	 */
+	void (*disable_interrupts)(struct tb_nhi *nhi);
+	void (*ring_interrupt_mask)(struct tb_nhi *nhi, unsigned int cause,
+				    bool mask);
 };
 
 /*

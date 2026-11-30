@@ -80,7 +80,7 @@ static void ring_interrupt_active(struct tb_ring *ring, bool active)
 	int index = ring_interrupt_index(ring) / 32 * 4;
 	int reg = REG_RING_INTERRUPT_BASE + index;
 	int interrupt_bit = ring_interrupt_index(ring) & 31;
-	int mask = 1 << interrupt_bit;
+	u32 mask = BIT(interrupt_bit);
 	u32 old, new;
 
 	if (ring->irq > 0) {
@@ -130,6 +130,12 @@ static void ring_interrupt_active(struct tb_ring *ring, bool active)
 			  ring->vector * 4);
 	}
 
+	if (ring->nhi->ops->ring_interrupt_mask) {
+		ring->nhi->ops->ring_interrupt_mask(ring->nhi,
+						ring_interrupt_index(ring), !active);
+		return;
+	}
+
 	old = ioread32(ring->nhi->iobase + reg);
 	if (active)
 		new = old | mask;
@@ -154,11 +160,19 @@ static void ring_interrupt_active(struct tb_ring *ring, bool active)
 /*
  * nhi_disable_interrupts() - disable interrupts for all rings
  *
- * Use only during init and shutdown.
+ * Use only during init and shutdown, without the NHI lock held. The caller
+ * must keep MMIO accessible and serialize against interrupt rearming. This
+ * does not release physical IRQs or drain interrupt work.
  */
 void nhi_disable_interrupts(struct tb_nhi *nhi)
 {
 	int i = 0;
+
+	if (nhi->ops->disable_interrupts) {
+		nhi->ops->disable_interrupts(nhi);
+		return;
+	}
+
 	/* disable interrupts */
 	for (i = 0; i < RING_INTERRUPT_REG_COUNT(nhi); i++)
 		nhi_mask_interrupt(nhi, ~0, 4 * i);
@@ -393,6 +407,11 @@ static void __ring_interrupt_mask(struct tb_ring *ring, bool mask)
 	int bit = idx % 32;
 	u32 val;
 
+	if (ring->nhi->ops->ring_interrupt_mask) {
+		ring->nhi->ops->ring_interrupt_mask(ring->nhi, idx, mask);
+		return;
+	}
+
 	val = ioread32(ring->nhi->iobase + reg);
 	if (mask)
 		val &= ~BIT(bit);
@@ -420,7 +439,7 @@ static void __ring_interrupt(struct tb_ring *ring)
  * @ring: Ring to re-start the interrupt
  *
  * This will re-start (unmask) the ring interrupt once the user is done
- * with polling.
+ * with polling, provided the ring is still running and the NHI is not going away.
  */
 void tb_ring_poll_complete(struct tb_ring *ring)
 {
@@ -428,7 +447,7 @@ void tb_ring_poll_complete(struct tb_ring *ring)
 
 	spin_lock_irqsave(&ring->nhi->lock, flags);
 	spin_lock(&ring->lock);
-	if (ring->start_poll)
+	if (ring->start_poll && ring->running && !ring->nhi->going_away)
 		__ring_interrupt_mask(ring, false);
 	spin_unlock(&ring->lock);
 	spin_unlock_irqrestore(&ring->nhi->lock, flags);
@@ -579,7 +598,7 @@ static struct tb_ring *tb_ring_alloc(struct tb_nhi *nhi, u32 hop, int size,
 	ring->start_poll = start_poll;
 	ring->poll_data = poll_data;
 
-	ring->descriptors = dma_alloc_coherent(ring->nhi->dev,
+	ring->descriptors = dma_alloc_coherent(ring->nhi->dma_dev,
 					       size * sizeof(*ring->descriptors),
 					       &ring->descriptors_dma, GFP_KERNEL | __GFP_ZERO);
 	if (!ring->descriptors)
@@ -599,7 +618,7 @@ err_release_msix:
 	if (nhi->ops->release_ring_irq)
 		nhi->ops->release_ring_irq(ring);
 err_free_descs:
-	dma_free_coherent(ring->nhi->dev,
+	dma_free_coherent(ring->nhi->dma_dev,
 			  ring->size * sizeof(*ring->descriptors),
 			  ring->descriptors, ring->descriptors_dma);
 err_free_ring:
@@ -836,7 +855,7 @@ void tb_ring_free(struct tb_ring *ring)
 	if (nhi->ops->release_ring_irq)
 		nhi->ops->release_ring_irq(ring);
 
-	dma_free_coherent(ring->nhi->dev,
+	dma_free_coherent(ring->nhi->dma_dev,
 			  ring->size * sizeof(*ring->descriptors),
 			  ring->descriptors, ring->descriptors_dma);
 
@@ -936,52 +955,75 @@ enum nhi_fw_mode nhi_mailbox_mode(struct tb_nhi *nhi)
 	return (enum nhi_fw_mode)val;
 }
 
+/**
+ * nhi_handle_interrupt() - Dispatch one captured interrupt cause
+ * @nhi: NHI that reported the cause
+ * @cause: Bit index in the TX, RX and RX overflow status fields
+ *
+ * The caller must hold @nhi->lock. This does not read or acknowledge the
+ * interrupt status. Polling rings retain their normal interrupt masking.
+ *
+ * Return: %true if a transport that masked the captured cause may reenable it.
+ * The caller must keep @nhi->lock held until it consumes this result. Stopped,
+ * polling and interrupt-disabled rings are not rearmed, nor is an NHI that is
+ * going away. This result does not change the normal notification behavior.
+ */
+bool nhi_handle_interrupt(struct tb_nhi *nhi, unsigned int cause)
+{
+	struct tb_ring *ring;
+	int hop, type;
+	bool rearm;
+
+	lockdep_assert_held(&nhi->lock);
+	if (WARN_ON_ONCE(cause >= 3 * nhi->hop_count))
+		return false;
+
+	type = cause / nhi->hop_count;
+	hop = cause % nhi->hop_count;
+	if (type == 2) {
+		dev_warn(nhi->dev, "RX overflow for ring %d\n", hop);
+		return false;
+	}
+	if (type == 0)
+		ring = nhi->tx_rings[hop];
+	else
+		ring = nhi->rx_rings[hop];
+	if (ring == NULL) {
+		dev_warn(nhi->dev,
+			 "got interrupt for inactive %s ring %d\n",
+			 type ? "RX" : "TX", hop);
+		return false;
+	}
+
+	spin_lock(&ring->lock);
+	__ring_interrupt(ring);
+	rearm = ring->running && !ring->start_poll &&
+		!(ring->flags & RING_FLAG_NO_INTERRUPT) && !nhi->going_away;
+	spin_unlock(&ring->lock);
+
+	return rearm;
+}
+
 void nhi_interrupt_work(struct work_struct *work)
 {
 	struct tb_nhi *nhi = container_of(work, typeof(*nhi), interrupt_work);
-	int value = 0; /* Suppress uninitialized usage warning. */
+	u32 value = 0;
 	int bit;
-	int hop = -1;
-	int type = 0; /* current interrupt type 0: TX, 1: RX, 2: RX overflow */
-	struct tb_ring *ring;
 
 	spin_lock_irq(&nhi->lock);
 
 	/*
 	 * Starting at REG_RING_NOTIFY_BASE there are three status bitfields
 	 * (TX, RX, RX overflow). We iterate over the bits and read a new
-	 * dwords as required. The registers are cleared on read.
+	 * dword as required. The registers are cleared on read.
 	 */
 	for (bit = 0; bit < 3 * nhi->hop_count; bit++) {
 		if (bit % 32 == 0)
 			value = ioread32(nhi->iobase
 					 + REG_RING_NOTIFY_BASE
 					 + 4 * (bit / 32));
-		if (++hop == nhi->hop_count) {
-			hop = 0;
-			type++;
-		}
-		if ((value & (1 << (bit % 32))) == 0)
-			continue;
-		if (type == 2) {
-			dev_warn(nhi->dev, "RX overflow for ring %d\n", hop);
-			continue;
-		}
-		if (type == 0)
-			ring = nhi->tx_rings[hop];
-		else
-			ring = nhi->rx_rings[hop];
-		if (ring == NULL) {
-			dev_warn(nhi->dev,
-				 "got interrupt for inactive %s ring %d\n",
-				 type ? "RX" : "TX",
-				 hop);
-			continue;
-		}
-
-		spin_lock(&ring->lock);
-		__ring_interrupt(ring);
-		spin_unlock(&ring->lock);
+		if (value & BIT(bit % 32))
+			nhi_handle_interrupt(nhi, bit);
 	}
 	spin_unlock_irq(&nhi->lock);
 }
@@ -1218,6 +1260,10 @@ int nhi_probe(struct tb_nhi *nhi)
 	if (!nhi->ops->init_interrupts)
 		return dev_err_probe(dev, -EINVAL, "missing required NHI ops\n");
 
+	if (!nhi->dma_dev)
+		nhi->dma_dev = dev;
+
+	/* Interrupt registration may make the handler live immediately. */
 	spin_lock_init(&nhi->lock);
 	INIT_WORK(&nhi->interrupt_work, nhi_interrupt_work);
 	init_completion(&nhi->domain_released);
@@ -1240,12 +1286,6 @@ int nhi_probe(struct tb_nhi *nhi)
 	res = nhi->ops->init_interrupts(nhi);
 	if (res)
 		return dev_err_probe(dev, res, "cannot enable interrupts, aborting\n");
-
-	res = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(64));
-	if (res) {
-		dev_err_probe(dev, res, "failed to set DMA mask\n");
-		goto err_shutdown;
-	}
 
 	if (nhi->ops->init) {
 		res = nhi->ops->init(nhi);
