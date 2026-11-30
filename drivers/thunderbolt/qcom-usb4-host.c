@@ -1253,6 +1253,7 @@ static void qcom_usb4_host_shutdown(struct platform_device *pdev)
 
 static const struct of_device_id qcom_usb4_host_of_match[] = {
 	{ .compatible = "qcom,glymur-usb4" },
+	{ .compatible = "qcom,x1e80100-usb4" },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, qcom_usb4_host_of_match);
