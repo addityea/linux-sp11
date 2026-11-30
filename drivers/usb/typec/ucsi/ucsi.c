@@ -744,15 +744,16 @@ static void pmic_glink_ucsi_enable_tbt_cam(struct ucsi_connector *con,
 	command = UCSI_SET_NEW_CAM | UCSI_CONNECTOR_NUMBER(con->num) |
 		  UCSI_SET_NEW_CAM_SET_AM(0);
 	ret = ucsi_send_command(con->ucsi, command, NULL, 0);
-	dev_info(&con->dev, "sp11 tbt-quirk: CAM clear %d\n", ret);
+	dev_info(con->ucsi->dev, "sp11 tbt-quirk con%u: CAM clear %d\n",
+		 con->num, ret);
 
 	/* Ask for the partner Thunderbolt mode; VDO 0 (PD Discover not
 	 * round-tripped by us; firmware owns the PD state machine). */
 	command = UCSI_SET_NEW_CAM | UCSI_CONNECTOR_NUMBER(con->num) |
 		  UCSI_SET_NEW_CAM_SET_AM(am_index) | (1ULL << 23);
 	ret = ucsi_send_command(con->ucsi, command, NULL, 0);
-	dev_info(&con->dev, "sp11 tbt-quirk: SET_NEW_CAM am=%d %d\n",
-		 am_index, ret);
+	dev_info(con->ucsi->dev, "sp11 tbt-quirk con%u: SET_NEW_CAM am=%d %d\n",
+		 con->num, am_index, ret);
 }
 
 static int ucsi_register_altmodes(struct ucsi_connector *con, u8 recipient)
