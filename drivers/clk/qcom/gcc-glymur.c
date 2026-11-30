@@ -7,6 +7,7 @@
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
+#include <linux/soc/qcom/glymur-usb4.h>
 
 #include <dt-bindings/clock/qcom,glymur-gcc.h>
 
@@ -589,16 +590,6 @@ static const struct clk_parent_data gcc_parent_data_30[] = {
 	{ .index = DT_USB4_0_PHY_GCC_USB4RTR_MAX_PIPE_CLK },
 };
 
-static const struct parent_map gcc_parent_map_31[] = {
-	{ P_USB4_0_PHY_GCC_USB4_PCIE_PIPE_CLK, 0 },
-	{ P_BI_TCXO, 2 },
-};
-
-static const struct clk_parent_data gcc_parent_data_31[] = {
-	{ .index = DT_USB4_0_PHY_GCC_USB4_PCIE_PIPE_CLK },
-	{ .index = DT_BI_TCXO },
-};
-
 static const struct parent_map gcc_parent_map_32[] = {
 	{ P_BI_TCXO, 0 },
 	{ P_GCC_GPLL0_OUT_MAIN, 1 },
@@ -621,26 +612,6 @@ static const struct parent_map gcc_parent_map_33[] = {
 static const struct clk_parent_data gcc_parent_data_33[] = {
 	{ .index = DT_GCC_USB4_0_PHY_PCIE_PIPEGMUX_CLK_SRC },
 	{ .index = DT_USB4_0_PHY_GCC_USB4_PCIE_PIPE_CLK },
-};
-
-static const struct parent_map gcc_parent_map_34[] = {
-	{ P_QUSB4PHY_0_GCC_USB4_RX0_CLK, 0 },
-	{ P_BI_TCXO, 2 },
-};
-
-static const struct clk_parent_data gcc_parent_data_34[] = {
-	{ .index = DT_QUSB4PHY_0_GCC_USB4_RX0_CLK },
-	{ .index = DT_BI_TCXO },
-};
-
-static const struct parent_map gcc_parent_map_35[] = {
-	{ P_QUSB4PHY_0_GCC_USB4_RX1_CLK, 0 },
-	{ P_BI_TCXO, 2 },
-};
-
-static const struct clk_parent_data gcc_parent_data_35[] = {
-	{ .index = DT_QUSB4PHY_0_GCC_USB4_RX1_CLK },
-	{ .index = DT_BI_TCXO },
 };
 
 static const struct parent_map gcc_parent_map_36[] = {
@@ -673,16 +644,6 @@ static const struct clk_parent_data gcc_parent_data_38[] = {
 	{ .index = DT_USB4_1_PHY_GCC_USB4RTR_MAX_PIPE_CLK },
 };
 
-static const struct parent_map gcc_parent_map_39[] = {
-	{ P_USB4_1_PHY_GCC_USB4_PCIE_PIPE_CLK, 0 },
-	{ P_BI_TCXO, 2 },
-};
-
-static const struct clk_parent_data gcc_parent_data_39[] = {
-	{ .index = DT_USB4_1_PHY_GCC_USB4_PCIE_PIPE_CLK },
-	{ .index = DT_BI_TCXO },
-};
-
 static const struct parent_map gcc_parent_map_40[] = {
 	{ P_GCC_USB4_1_PHY_PCIE_PIPEGMUX_CLK_SRC, 0 },
 	{ P_USB4_1_PHY_GCC_USB4_PCIE_PIPE_CLK, 1 },
@@ -705,26 +666,6 @@ static const struct clk_parent_data gcc_parent_data_41[] = {
 	{ .hw = &gcc_gpll0.clkr.hw },
 	{ .hw = &gcc_gpll5.clkr.hw },
 	{ .hw = &gcc_gpll0_out_even.clkr.hw },
-};
-
-static const struct parent_map gcc_parent_map_42[] = {
-	{ P_QUSB4PHY_1_GCC_USB4_RX0_CLK, 0 },
-	{ P_BI_TCXO, 2 },
-};
-
-static const struct clk_parent_data gcc_parent_data_42[] = {
-	{ .index = DT_QUSB4PHY_1_GCC_USB4_RX0_CLK },
-	{ .index = DT_BI_TCXO },
-};
-
-static const struct parent_map gcc_parent_map_43[] = {
-	{ P_QUSB4PHY_1_GCC_USB4_RX1_CLK, 0 },
-	{ P_BI_TCXO, 2 },
-};
-
-static const struct clk_parent_data gcc_parent_data_43[] = {
-	{ .index = DT_QUSB4PHY_1_GCC_USB4_RX1_CLK },
-	{ .index = DT_BI_TCXO },
 };
 
 static const struct parent_map gcc_parent_map_44[] = {
@@ -757,16 +698,6 @@ static const struct clk_parent_data gcc_parent_data_46[] = {
 	{ .index = DT_USB4_2_PHY_GCC_USB4RTR_MAX_PIPE_CLK },
 };
 
-static const struct parent_map gcc_parent_map_47[] = {
-	{ P_USB4_2_PHY_GCC_USB4_PCIE_PIPE_CLK, 0 },
-	{ P_BI_TCXO, 2 },
-};
-
-static const struct clk_parent_data gcc_parent_data_47[] = {
-	{ .index = DT_USB4_2_PHY_GCC_USB4_PCIE_PIPE_CLK },
-	{ .index = DT_BI_TCXO },
-};
-
 static const struct parent_map gcc_parent_map_48[] = {
 	{ P_GCC_USB4_2_PHY_PCIE_PIPEGMUX_CLK_SRC, 0 },
 	{ P_USB4_2_PHY_GCC_USB4_PCIE_PIPE_CLK, 1 },
@@ -775,26 +706,6 @@ static const struct parent_map gcc_parent_map_48[] = {
 static const struct clk_parent_data gcc_parent_data_48[] = {
 	{ .index = DT_GCC_USB4_2_PHY_PCIE_PIPEGMUX_CLK_SRC },
 	{ .index = DT_USB4_2_PHY_GCC_USB4_PCIE_PIPE_CLK },
-};
-
-static const struct parent_map gcc_parent_map_49[] = {
-	{ P_QUSB4PHY_2_GCC_USB4_RX0_CLK, 0 },
-	{ P_BI_TCXO, 2 },
-};
-
-static const struct clk_parent_data gcc_parent_data_49[] = {
-	{ .index = DT_QUSB4PHY_2_GCC_USB4_RX0_CLK },
-	{ .index = DT_BI_TCXO },
-};
-
-static const struct parent_map gcc_parent_map_50[] = {
-	{ P_QUSB4PHY_2_GCC_USB4_RX1_CLK, 0 },
-	{ P_BI_TCXO, 2 },
-};
-
-static const struct clk_parent_data gcc_parent_data_50[] = {
-	{ .index = DT_QUSB4PHY_2_GCC_USB4_RX1_CLK },
-	{ .index = DT_BI_TCXO },
 };
 
 static const struct parent_map gcc_parent_map_51[] = {
@@ -1069,17 +980,12 @@ static struct clk_regmap_mux gcc_usb4_0_phy_dp1_clk_src = {
 	},
 };
 
-static struct clk_regmap_mux gcc_usb4_0_phy_p2rr2p_pipe_clk_src = {
+static struct clk_regmap_phy_mux gcc_usb4_0_phy_p2rr2p_pipe_clk_src = {
 	.reg = 0x2b0f0,
-	.shift = 0,
-	.width = 2,
-	.parent_map = gcc_parent_map_31,
 	.clkr = {
 		.hw.init = &(const struct clk_init_data) {
 			.name = "gcc_usb4_0_phy_p2rr2p_pipe_clk_src",
-			.parent_data = gcc_parent_data_31,
-			.num_parents = ARRAY_SIZE(gcc_parent_data_31),
-			.ops = &clk_regmap_mux_closest_ops,
+			.ops = &clk_regmap_phy_mux_ops,
 		},
 	},
 };
@@ -1099,32 +1005,22 @@ static struct clk_regmap_mux gcc_usb4_0_phy_pcie_pipe_mux_clk_src = {
 	},
 };
 
-static struct clk_regmap_mux gcc_usb4_0_phy_rx0_clk_src = {
+static struct clk_regmap_phy_mux gcc_usb4_0_phy_rx0_clk_src = {
 	.reg = 0x2b0c0,
-	.shift = 0,
-	.width = 2,
-	.parent_map = gcc_parent_map_34,
 	.clkr = {
 		.hw.init = &(const struct clk_init_data) {
 			.name = "gcc_usb4_0_phy_rx0_clk_src",
-			.parent_data = gcc_parent_data_34,
-			.num_parents = ARRAY_SIZE(gcc_parent_data_34),
-			.ops = &clk_regmap_mux_closest_ops,
+			.ops = &clk_regmap_phy_mux_ops,
 		},
 	},
 };
 
-static struct clk_regmap_mux gcc_usb4_0_phy_rx1_clk_src = {
+static struct clk_regmap_phy_mux gcc_usb4_0_phy_rx1_clk_src = {
 	.reg = 0x2b0d4,
-	.shift = 0,
-	.width = 2,
-	.parent_map = gcc_parent_map_35,
 	.clkr = {
 		.hw.init = &(const struct clk_init_data) {
 			.name = "gcc_usb4_0_phy_rx1_clk_src",
-			.parent_data = gcc_parent_data_35,
-			.num_parents = ARRAY_SIZE(gcc_parent_data_35),
-			.ops = &clk_regmap_mux_closest_ops,
+			.ops = &clk_regmap_phy_mux_ops,
 		},
 	},
 };
@@ -1174,17 +1070,12 @@ static struct clk_regmap_mux gcc_usb4_1_phy_dp1_clk_src = {
 	},
 };
 
-static struct clk_regmap_mux gcc_usb4_1_phy_p2rr2p_pipe_clk_src = {
+static struct clk_regmap_phy_mux gcc_usb4_1_phy_p2rr2p_pipe_clk_src = {
 	.reg = 0x2d114,
-	.shift = 0,
-	.width = 2,
-	.parent_map = gcc_parent_map_39,
 	.clkr = {
 		.hw.init = &(const struct clk_init_data) {
 			.name = "gcc_usb4_1_phy_p2rr2p_pipe_clk_src",
-			.parent_data = gcc_parent_data_39,
-			.num_parents = ARRAY_SIZE(gcc_parent_data_39),
-			.ops = &clk_regmap_mux_closest_ops,
+			.ops = &clk_regmap_phy_mux_ops,
 		},
 	},
 };
@@ -1204,32 +1095,22 @@ static struct clk_regmap_mux gcc_usb4_1_phy_pcie_pipe_mux_clk_src = {
 	},
 };
 
-static struct clk_regmap_mux gcc_usb4_1_phy_rx0_clk_src = {
+static struct clk_regmap_phy_mux gcc_usb4_1_phy_rx0_clk_src = {
 	.reg = 0x2d0e4,
-	.shift = 0,
-	.width = 2,
-	.parent_map = gcc_parent_map_42,
 	.clkr = {
 		.hw.init = &(const struct clk_init_data) {
 			.name = "gcc_usb4_1_phy_rx0_clk_src",
-			.parent_data = gcc_parent_data_42,
-			.num_parents = ARRAY_SIZE(gcc_parent_data_42),
-			.ops = &clk_regmap_mux_closest_ops,
+			.ops = &clk_regmap_phy_mux_ops,
 		},
 	},
 };
 
-static struct clk_regmap_mux gcc_usb4_1_phy_rx1_clk_src = {
+static struct clk_regmap_phy_mux gcc_usb4_1_phy_rx1_clk_src = {
 	.reg = 0x2d0f8,
-	.shift = 0,
-	.width = 2,
-	.parent_map = gcc_parent_map_43,
 	.clkr = {
 		.hw.init = &(const struct clk_init_data) {
 			.name = "gcc_usb4_1_phy_rx1_clk_src",
-			.parent_data = gcc_parent_data_43,
-			.num_parents = ARRAY_SIZE(gcc_parent_data_43),
-			.ops = &clk_regmap_mux_closest_ops,
+			.ops = &clk_regmap_phy_mux_ops,
 		},
 	},
 };
@@ -1279,17 +1160,12 @@ static struct clk_regmap_mux gcc_usb4_2_phy_dp1_clk_src = {
 	},
 };
 
-static struct clk_regmap_mux gcc_usb4_2_phy_p2rr2p_pipe_clk_src = {
+static struct clk_regmap_phy_mux gcc_usb4_2_phy_p2rr2p_pipe_clk_src = {
 	.reg = 0xe00f4,
-	.shift = 0,
-	.width = 2,
-	.parent_map = gcc_parent_map_47,
 	.clkr = {
 		.hw.init = &(const struct clk_init_data) {
 			.name = "gcc_usb4_2_phy_p2rr2p_pipe_clk_src",
-			.parent_data = gcc_parent_data_47,
-			.num_parents = ARRAY_SIZE(gcc_parent_data_47),
-			.ops = &clk_regmap_mux_closest_ops,
+			.ops = &clk_regmap_phy_mux_ops,
 		},
 	},
 };
@@ -1309,32 +1185,22 @@ static struct clk_regmap_mux gcc_usb4_2_phy_pcie_pipe_mux_clk_src = {
 	},
 };
 
-static struct clk_regmap_mux gcc_usb4_2_phy_rx0_clk_src = {
+static struct clk_regmap_phy_mux gcc_usb4_2_phy_rx0_clk_src = {
 	.reg = 0xe00c4,
-	.shift = 0,
-	.width = 2,
-	.parent_map = gcc_parent_map_49,
 	.clkr = {
 		.hw.init = &(const struct clk_init_data) {
 			.name = "gcc_usb4_2_phy_rx0_clk_src",
-			.parent_data = gcc_parent_data_49,
-			.num_parents = ARRAY_SIZE(gcc_parent_data_49),
-			.ops = &clk_regmap_mux_closest_ops,
+			.ops = &clk_regmap_phy_mux_ops,
 		},
 	},
 };
 
-static struct clk_regmap_mux gcc_usb4_2_phy_rx1_clk_src = {
+static struct clk_regmap_phy_mux gcc_usb4_2_phy_rx1_clk_src = {
 	.reg = 0xe00d8,
-	.shift = 0,
-	.width = 2,
-	.parent_map = gcc_parent_map_50,
 	.clkr = {
 		.hw.init = &(const struct clk_init_data) {
 			.name = "gcc_usb4_2_phy_rx1_clk_src",
-			.parent_data = gcc_parent_data_50,
-			.num_parents = ARRAY_SIZE(gcc_parent_data_50),
-			.ops = &clk_regmap_mux_closest_ops,
+			.ops = &clk_regmap_phy_mux_ops,
 		},
 	},
 };
@@ -7752,7 +7618,7 @@ static struct gdsc gcc_usb20_prim_gdsc = {
 	.pd = {
 		.name = "gcc_usb20_prim_gdsc",
 	},
-	.pwrsts = PWRSTS_OFF_ON,
+	.pwrsts = PWRSTS_RET_ON,
 	.flags = POLL_CFG_GDSCR | RETAIN_FF_ENABLE,
 };
 
@@ -7764,7 +7630,7 @@ static struct gdsc gcc_usb30_mp_gdsc = {
 	.pd = {
 		.name = "gcc_usb30_mp_gdsc",
 	},
-	.pwrsts = PWRSTS_OFF_ON,
+	.pwrsts = PWRSTS_RET_ON,
 	.flags = POLL_CFG_GDSCR | RETAIN_FF_ENABLE,
 };
 
@@ -7776,7 +7642,7 @@ static struct gdsc gcc_usb30_prim_gdsc = {
 	.pd = {
 		.name = "gcc_usb30_prim_gdsc",
 	},
-	.pwrsts = PWRSTS_OFF_ON,
+	.pwrsts = PWRSTS_RET_ON,
 	.flags = POLL_CFG_GDSCR | RETAIN_FF_ENABLE,
 };
 
@@ -7788,7 +7654,7 @@ static struct gdsc gcc_usb30_sec_gdsc = {
 	.pd = {
 		.name = "gcc_usb30_sec_gdsc",
 	},
-	.pwrsts = PWRSTS_OFF_ON,
+	.pwrsts = PWRSTS_RET_ON,
 	.flags = POLL_CFG_GDSCR | RETAIN_FF_ENABLE,
 };
 
@@ -7800,7 +7666,7 @@ static struct gdsc gcc_usb30_tert_gdsc = {
 	.pd = {
 		.name = "gcc_usb30_tert_gdsc",
 	},
-	.pwrsts = PWRSTS_OFF_ON,
+	.pwrsts = PWRSTS_RET_ON,
 	.flags = POLL_CFG_GDSCR | RETAIN_FF_ENABLE,
 };
 
@@ -7812,7 +7678,7 @@ static struct gdsc gcc_usb3_mp_ss0_phy_gdsc = {
 	.pd = {
 		.name = "gcc_usb3_mp_ss0_phy_gdsc",
 	},
-	.pwrsts = PWRSTS_OFF_ON,
+	.pwrsts = PWRSTS_RET_ON,
 	.flags = POLL_CFG_GDSCR | RETAIN_FF_ENABLE,
 };
 
@@ -7824,7 +7690,7 @@ static struct gdsc gcc_usb3_mp_ss1_phy_gdsc = {
 	.pd = {
 		.name = "gcc_usb3_mp_ss1_phy_gdsc",
 	},
-	.pwrsts = PWRSTS_OFF_ON,
+	.pwrsts = PWRSTS_RET_ON,
 	.flags = POLL_CFG_GDSCR | RETAIN_FF_ENABLE,
 };
 
@@ -7872,7 +7738,7 @@ static struct gdsc gcc_usb_0_phy_gdsc = {
 	.pd = {
 		.name = "gcc_usb_0_phy_gdsc",
 	},
-	.pwrsts = PWRSTS_OFF_ON,
+	.pwrsts = PWRSTS_RET_ON,
 	.flags = POLL_CFG_GDSCR | RETAIN_FF_ENABLE,
 };
 
@@ -7884,7 +7750,7 @@ static struct gdsc gcc_usb_1_phy_gdsc = {
 	.pd = {
 		.name = "gcc_usb_1_phy_gdsc",
 	},
-	.pwrsts = PWRSTS_OFF_ON,
+	.pwrsts = PWRSTS_RET_ON,
 	.flags = POLL_CFG_GDSCR | RETAIN_FF_ENABLE,
 };
 
@@ -7896,7 +7762,7 @@ static struct gdsc gcc_usb_2_phy_gdsc = {
 	.pd = {
 		.name = "gcc_usb_2_phy_gdsc",
 	},
-	.pwrsts = PWRSTS_OFF_ON,
+	.pwrsts = PWRSTS_RET_ON,
 	.flags = POLL_CFG_GDSCR | RETAIN_FF_ENABLE,
 };
 
@@ -8443,6 +8309,11 @@ static const struct qcom_reset_map gcc_glymur_resets[] = {
 	[GCC_VIDEO_AXI1_CLK_ARES] = { 0x32044, 2 },
 	[GCC_VIDEO_BCR] = { 0x32000 },
 	[GCC_VIDEO_AXI0C_CLK_ARES] = { 0x32030, 2 },
+	[GCC_USB4PHY_0_PHY_PRIM_BCR] = { 0xdb01c },
+	[GCC_USB4PHY_1_PHY_SEC_BCR] = { 0x2c01c },
+	[GCC_USB4PHY_2_PHY_TERT_BCR] = { 0xbe01c },
+	[GCC_USB4_1_DP0_PHY_SEC_BCR] = { 0x2c010 },
+	[GCC_USB4_2_DP0_PHY_TERT_BCR] = { 0xbe010 },
 };
 
 static const struct clk_rcg_dfs_data gcc_dfs_clocks[] = {
@@ -8525,9 +8396,144 @@ static const struct of_device_id gcc_glymur_match_table[] = {
 };
 MODULE_DEVICE_TABLE(of, gcc_glymur_match_table);
 
+/*
+ * USB4 host router startup operations. The router frontend cannot express
+ * these through clock or reset consumers: the RX muxes must run from TCXO
+ * with their gates enabled across the router reset, the memory-force and
+ * clock-gating bits are toggled at fixed points of the firmware sequence,
+ * and the opaque control bit has no verified signal name.
+ */
+struct glymur_usb4_gcc_regs {
+	u32 ctrl;
+	u32 sys;
+	u32 pipe;
+	u32 rx_gate[2];
+	u32 rx_mux[2];
+};
+
+static const struct glymur_usb4_gcc_regs glymur_usb4_gcc_regs[] = {
+	[0] = {
+		.ctrl = 0x600c0,
+		.sys = 0x2b05c,
+		.pipe = 0x2b0bc,
+		.rx_gate = { 0x2b0c4, 0x2b0d8 },
+		.rx_mux = { 0x2b0c0, 0x2b0d4 },
+	},
+	[1] = {
+		.ctrl = 0x600ac,
+		.sys = 0x2d05c,
+		.pipe = 0x2d0e0,
+		.rx_gate = { 0x2d0e8, 0x2d0fc },
+		.rx_mux = { 0x2d0e4, 0x2d0f8 },
+	},
+};
+
+#define GLYMUR_USB4_RX_MUX_MASK		GENMASK(1, 0)
+#define GLYMUR_USB4_RX_MUX_PHY		0
+#define GLYMUR_USB4_RX_MUX_TCXO		2
+#define GLYMUR_USB4_CTRL_BIT		BIT(3)
+#define GLYMUR_USB4_PIPE_HWCG_BIT	BIT(1)
+
+static struct regmap *glymur_gcc_regmap;
+
+static const struct glymur_usb4_gcc_regs *glymur_usb4_regs(unsigned int port)
+{
+	if (!glymur_gcc_regmap || port >= ARRAY_SIZE(glymur_usb4_gcc_regs))
+		return NULL;
+	return &glymur_usb4_gcc_regs[port];
+}
+
+int glymur_gcc_usb4_rx_select(unsigned int port, bool phy)
+{
+	const struct glymur_usb4_gcc_regs *r = glymur_usb4_regs(port);
+	u32 want = phy ? GLYMUR_USB4_RX_MUX_PHY : GLYMUR_USB4_RX_MUX_TCXO;
+	u32 cur[2];
+	int i, ret;
+
+	if (!r)
+		return -ENODEV;
+	for (i = 0; i < 2; i++) {
+		ret = regmap_read(glymur_gcc_regmap, r->rx_mux[i], &cur[i]);
+		if (ret)
+			return ret;
+	}
+	if ((cur[0] & GLYMUR_USB4_RX_MUX_MASK) == want &&
+	    (cur[1] & GLYMUR_USB4_RX_MUX_MASK) == want)
+		return 0;
+	for (i = 0; i < 2; i++) {
+		ret = regmap_update_bits(glymur_gcc_regmap, r->rx_gate[i], BIT(0), 0);
+		if (ret)
+			return ret;
+	}
+	for (i = 0; i < 2; i++) {
+		ret = regmap_update_bits(glymur_gcc_regmap, r->rx_mux[i],
+					 GLYMUR_USB4_RX_MUX_MASK, want);
+		if (ret)
+			return ret;
+	}
+	for (i = 0; i < 2; i++) {
+		ret = regmap_update_bits(glymur_gcc_regmap, r->rx_gate[i], BIT(0), BIT(0));
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+EXPORT_SYMBOL_GPL(glymur_gcc_usb4_rx_select);
+
+int glymur_gcc_usb4_ctrl_bit(unsigned int port, bool set)
+{
+	const struct glymur_usb4_gcc_regs *r = glymur_usb4_regs(port);
+
+	if (!r)
+		return -ENODEV;
+	return regmap_update_bits(glymur_gcc_regmap, r->ctrl, GLYMUR_USB4_CTRL_BIT,
+				  set ? GLYMUR_USB4_CTRL_BIT : 0);
+}
+EXPORT_SYMBOL_GPL(glymur_gcc_usb4_ctrl_bit);
+
+int glymur_gcc_usb4_sys_force_mem(unsigned int port, bool on)
+{
+	const struct glymur_usb4_gcc_regs *r = glymur_usb4_regs(port);
+
+	if (!r)
+		return -ENODEV;
+	return regmap_update_bits(glymur_gcc_regmap, r->sys, CBCR_FORCE_MEM_CORE_ON,
+				  on ? CBCR_FORCE_MEM_CORE_ON : 0);
+}
+EXPORT_SYMBOL_GPL(glymur_gcc_usb4_sys_force_mem);
+
+int glymur_gcc_usb4_pipe_hwcg(unsigned int port, bool enable)
+{
+	const struct glymur_usb4_gcc_regs *r = glymur_usb4_regs(port);
+
+	if (!r)
+		return -ENODEV;
+	return regmap_update_bits(glymur_gcc_regmap, r->pipe, GLYMUR_USB4_PIPE_HWCG_BIT,
+				  enable ? GLYMUR_USB4_PIPE_HWCG_BIT : 0);
+}
+EXPORT_SYMBOL_GPL(glymur_gcc_usb4_pipe_hwcg);
+
+int glymur_gcc_usb4_sys_ready(unsigned int port, unsigned int timeout_us)
+{
+	const struct glymur_usb4_gcc_regs *r = glymur_usb4_regs(port);
+	u32 val;
+
+	if (!r)
+		return -ENODEV;
+	return regmap_read_poll_timeout(glymur_gcc_regmap, r->sys, val,
+					!(val & CBCR_CLK_OFF), 10, timeout_us);
+}
+EXPORT_SYMBOL_GPL(glymur_gcc_usb4_sys_ready);
+
 static int gcc_glymur_probe(struct platform_device *pdev)
 {
-	return qcom_cc_probe(pdev, &gcc_glymur_desc);
+	int ret;
+
+	ret = qcom_cc_probe(pdev, &gcc_glymur_desc);
+	if (ret)
+		return ret;
+	glymur_gcc_regmap = dev_get_regmap(&pdev->dev, NULL);
+	return 0;
 }
 
 static struct platform_driver gcc_glymur_driver = {
