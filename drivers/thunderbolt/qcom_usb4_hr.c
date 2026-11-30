@@ -1622,11 +1622,15 @@ static DEVICE_ATTR_WO(uc_activate);
 static ssize_t uc_pan_cmd_store(struct device *dev, struct device_attribute
 				*attr, const char *buf, size_t count)
 {
-	struct qcom_usb4_hr *hr = dev_get_drvdata(dev);
-	void __iomem *mailbox = hr->regs[6] + 0x1000 + 0xc;
+	struct qcom_usb4_hr *hr = qcom_usb4_hr_get(dev);
+	void __iomem *mailbox;
 	unsigned long word;
 	u32 val;
 	int ret;
+
+	if (!hr)
+		return -ENODEV;
+	mailbox = hr->regs[6] + 0x1000 + 0xc;
 
 	if (kstrtoul(buf, 0, &word) || word > U32_MAX || !word)
 		return -EINVAL;
