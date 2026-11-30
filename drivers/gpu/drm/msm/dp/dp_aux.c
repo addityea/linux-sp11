@@ -6,6 +6,7 @@
 #include <linux/delay.h>
 #include <linux/iopoll.h>
 #include <linux/phy/phy.h>
+#include <linux/soc/qcom/usb4-dp.h>
 #include <drm/drm_print.h>
 
 #include "dp_reg.h"
@@ -43,6 +44,11 @@ struct msm_dp_aux_private {
 	u32 offset;
 	u32 segment;
 
+	bool external_connected;
+	bool saved_no_zero_sized;
+	struct drm_dp_aux *external_aux;
+	const struct msm_dp_usb4_ops *usb4_ops;
+	void *usb4_data;
 	struct drm_dp_aux msm_dp_aux;
 };
 
@@ -352,13 +358,29 @@ static ssize_t msm_dp_aux_transfer(struct drm_dp_aux *msm_dp_aux,
 
 	aux = container_of(msm_dp_aux, struct msm_dp_aux_private, msm_dp_aux);
 
+	/* Runtime resume may initialise AUX, so acquire the transfer lock after it. */
+	ret = pm_runtime_resume_and_get(msm_dp_aux->dev);
+	if (ret)
+		return ret;
+
+	/* Preserve this AUX object: panel, link and controller retain its address. */
+	mutex_lock(&aux->mutex);
+	if (aux->external_aux) {
+		if (!aux->enable_xfers || !aux->external_connected)
+			ret = -ENXIO;
+		else
+			ret = aux->external_aux->transfer(aux->external_aux, msg);
+		goto exit;
+	}
+
 	aux->native = msg->request & (DP_AUX_NATIVE_WRITE & DP_AUX_NATIVE_READ);
 
 	/* Ignore address only message */
 	if (msg->size == 0 || !msg->buffer) {
 		msg->reply = aux->native ?
 			DP_AUX_NATIVE_REPLY_ACK : DP_AUX_I2C_REPLY_ACK;
-		return msg->size;
+		ret = msg->size;
+		goto exit;
 	}
 
 	/* msg sanity check */
@@ -366,14 +388,10 @@ static ssize_t msm_dp_aux_transfer(struct drm_dp_aux *msm_dp_aux,
 	    msg->size > aux_cmd_i2c_max) {
 		DRM_ERROR("%s: invalid msg: size(%zu), request(%x)\n",
 			__func__, msg->size, msg->request);
-		return -EINVAL;
+		ret = -EINVAL;
+		goto exit;
 	}
 
-	ret = pm_runtime_resume_and_get(msm_dp_aux->dev);
-	if (ret)
-		return  ret;
-
-	mutex_lock(&aux->mutex);
 	if (!aux->initted) {
 		ret = -EIO;
 		goto exit;
@@ -507,14 +525,38 @@ void msm_dp_aux_enable_xfers(struct drm_dp_aux *msm_dp_aux, bool enabled)
 	aux->enable_xfers = enabled;
 }
 
+/*
+ * Whether the sink is plugged. For a tunneled (USB4) receiver the state is
+ * published by the router through the external AUX handoff, not by the
+ * native HPD/sink-count registers. Adapted from the Glymur baseline helper
+ * (the 7.3.6 tree has no msm_dp_aux_link_plugged yet); the native branch
+ * uses this tree's existing msm_dp_aux_is_link_connected.
+ */
+bool msm_dp_aux_link_plugged(struct drm_dp_aux *msm_dp_aux)
+{
+	struct msm_dp_aux_private *aux;
+
+	aux = container_of(msm_dp_aux, struct msm_dp_aux_private, msm_dp_aux);
+
+	if (READ_ONCE(aux->external_aux))
+		return READ_ONCE(aux->external_connected);
+
+	if (msm_dp_aux_is_link_connected(msm_dp_aux))
+		return true;
+
+	return false;
+}
+
 void msm_dp_aux_reconfig(struct drm_dp_aux *msm_dp_aux)
 {
 	struct msm_dp_aux_private *aux;
 
 	aux = container_of(msm_dp_aux, struct msm_dp_aux_private, msm_dp_aux);
 
-	phy_calibrate(aux->phy);
-	msm_dp_aux_reset(aux);
+	if (!READ_ONCE(aux->external_aux)) {
+		phy_calibrate(aux->phy);
+		msm_dp_aux_reset(aux);
+	}
 }
 
 void msm_dp_aux_init(struct drm_dp_aux *msm_dp_aux)
@@ -530,7 +572,8 @@ void msm_dp_aux_init(struct drm_dp_aux *msm_dp_aux)
 
 	mutex_lock(&aux->mutex);
 
-	msm_dp_aux_enable(aux);
+	if (!aux->external_aux)
+		msm_dp_aux_enable(aux);
 	aux->retry_cnt = 0;
 	aux->initted = true;
 
@@ -546,7 +589,8 @@ void msm_dp_aux_deinit(struct drm_dp_aux *msm_dp_aux)
 	mutex_lock(&aux->mutex);
 
 	aux->initted = false;
-	msm_dp_aux_disable(aux);
+	if (!aux->external_aux)
+		msm_dp_aux_disable(aux);
 
 	mutex_unlock(&aux->mutex);
 }
@@ -583,6 +627,9 @@ static int msm_dp_wait_hpd_asserted(struct drm_dp_aux *msm_dp_aux,
 
 	aux = container_of(msm_dp_aux, struct msm_dp_aux_private, msm_dp_aux);
 
+	if (READ_ONCE(aux->external_aux))
+		return READ_ONCE(aux->external_connected) ? 0 : -ENXIO;
+
 	ret = pm_runtime_resume_and_get(aux->dev);
 	if (ret)
 		return ret;
@@ -599,6 +646,9 @@ void msm_dp_aux_hpd_enable(struct drm_dp_aux *msm_dp_aux)
 		container_of(msm_dp_aux, struct msm_dp_aux_private, msm_dp_aux);
 	u32 reg;
 
+	if (READ_ONCE(aux->external_aux))
+		return;
+
 	/* Configure REFTIMER and enable it */
 	reg = msm_dp_read_aux(aux, REG_DP_DP_HPD_REFTIMER);
 	reg |= DP_DP_HPD_REFTIMER_ENABLE;
@@ -614,6 +664,9 @@ void msm_dp_aux_hpd_disable(struct drm_dp_aux *msm_dp_aux)
 		container_of(msm_dp_aux, struct msm_dp_aux_private, msm_dp_aux);
 	u32 reg;
 
+	if (READ_ONCE(aux->external_aux))
+		return;
+
 	reg = msm_dp_read_aux(aux, REG_DP_DP_HPD_REFTIMER);
 	reg &= ~DP_DP_HPD_REFTIMER_ENABLE;
 	msm_dp_write_aux(aux, REG_DP_DP_HPD_REFTIMER, reg);
@@ -627,6 +680,9 @@ void msm_dp_aux_hpd_intr_enable(struct drm_dp_aux *msm_dp_aux)
 		container_of(msm_dp_aux, struct msm_dp_aux_private, msm_dp_aux);
 	u32 reg;
 
+	if (READ_ONCE(aux->external_aux))
+		return;
+
 	reg = msm_dp_read_aux(aux, REG_DP_DP_HPD_INT_MASK);
 	reg |= DP_DP_HPD_INT_MASK;
 	msm_dp_write_aux(aux, REG_DP_DP_HPD_INT_MASK,
@@ -639,6 +695,9 @@ void msm_dp_aux_hpd_intr_disable(struct drm_dp_aux *msm_dp_aux)
 		container_of(msm_dp_aux, struct msm_dp_aux_private, msm_dp_aux);
 	u32 reg;
 
+	if (READ_ONCE(aux->external_aux))
+		return;
+
 	reg = msm_dp_read_aux(aux, REG_DP_DP_HPD_INT_MASK);
 	reg &= ~DP_DP_HPD_INT_MASK;
 	msm_dp_write_aux(aux, REG_DP_DP_HPD_INT_MASK,
@@ -650,6 +709,9 @@ u32 msm_dp_aux_get_hpd_intr_status(struct drm_dp_aux *msm_dp_aux)
 	struct msm_dp_aux_private *aux =
 		container_of(msm_dp_aux, struct msm_dp_aux_private, msm_dp_aux);
 	int isr, mask;
+
+	if (READ_ONCE(aux->external_aux))
+		return 0;
 
 	isr = msm_dp_read_aux(aux, REG_DP_DP_HPD_INT_STATUS);
 	msm_dp_write_aux(aux, REG_DP_DP_HPD_INT_ACK,
@@ -671,6 +733,9 @@ u32 msm_dp_aux_is_link_connected(struct drm_dp_aux *msm_dp_aux)
 	struct msm_dp_aux_private *aux =
 		container_of(msm_dp_aux, struct msm_dp_aux_private, msm_dp_aux);
 	u32 status;
+
+	if (READ_ONCE(aux->external_aux))
+		return READ_ONCE(aux->external_connected) ? 2 : 0;
 
 	status = msm_dp_read_aux(aux, REG_DP_DP_HPD_INT_STATUS);
 	status >>= DP_DP_HPD_STATE_STATUS_BITS_SHIFT;
@@ -726,4 +791,114 @@ void msm_dp_aux_put(struct drm_dp_aux *msm_dp_aux)
 	mutex_destroy(&aux->mutex);
 
 	devm_kfree(aux->dev, aux);
+}
+
+/* Serialized against both AUX transactions and provider teardown. */
+int msm_dp_aux_usb4_set(struct drm_dp_aux *msm_dp_aux,
+		      struct drm_dp_aux *external,
+		      const struct msm_dp_usb4_ops *ops, void *data)
+{
+	struct msm_dp_aux_private *aux =
+		container_of(msm_dp_aux, struct msm_dp_aux_private, msm_dp_aux);
+	int ret = 0;
+
+	mutex_lock(&aux->mutex);
+	if (external && (aux->is_edp || aux->external_aux || aux->enable_xfers)) {
+		ret = -EBUSY;
+	} else {
+		aux->enable_xfers = false;
+		aux->external_connected = false;
+		if (external) {
+			aux->saved_no_zero_sized = msm_dp_aux->no_zero_sized;
+			msm_dp_aux->no_zero_sized = external->no_zero_sized;
+		} else if (aux->external_aux) {
+			msm_dp_aux->no_zero_sized = aux->saved_no_zero_sized;
+		}
+		aux->usb4_ops = ops;
+		aux->usb4_data = data;
+		WRITE_ONCE(aux->external_aux, external);
+	}
+	mutex_unlock(&aux->mutex);
+	return ret;
+}
+
+bool msm_dp_aux_usb4_attached(struct drm_dp_aux *msm_dp_aux)
+{
+	struct msm_dp_aux_private *aux =
+		container_of(msm_dp_aux, struct msm_dp_aux_private, msm_dp_aux);
+
+	return READ_ONCE(aux->external_aux) != NULL;
+}
+
+int msm_dp_aux_usb4_configure_link(struct drm_dp_aux *msm_dp_aux, u32 rate, u32 lanes)
+{
+	struct msm_dp_aux_private *aux =
+		container_of(msm_dp_aux, struct msm_dp_aux_private, msm_dp_aux);
+	int ret = 0;
+
+	mutex_lock(&aux->mutex);
+	if (aux->external_aux && aux->usb4_ops && aux->usb4_ops->configure_link)
+		ret = aux->usb4_ops->configure_link(aux->usb4_data, rate, lanes);
+	mutex_unlock(&aux->mutex);
+	return ret;
+}
+
+int msm_dp_aux_usb4_train_link(struct drm_dp_aux *msm_dp_aux, u32 rate, u32 lanes)
+{
+	struct msm_dp_aux_private *aux =
+		container_of(msm_dp_aux, struct msm_dp_aux_private, msm_dp_aux);
+	int ret = -ENODEV;
+
+	mutex_lock(&aux->mutex);
+	if (aux->external_aux && aux->usb4_ops && aux->usb4_ops->train_link)
+		ret = aux->usb4_ops->train_link(aux->usb4_data, rate, lanes);
+	mutex_unlock(&aux->mutex);
+	return ret;
+}
+
+bool msm_dp_aux_usb4_fec_supported(struct drm_dp_aux *msm_dp_aux)
+{
+	struct msm_dp_aux_private *aux =
+		container_of(msm_dp_aux, struct msm_dp_aux_private, msm_dp_aux);
+	bool supported;
+
+	mutex_lock(&aux->mutex);
+	supported = aux->external_aux && aux->usb4_ops &&
+		    aux->usb4_ops->set_fec_ready;
+	mutex_unlock(&aux->mutex);
+	return supported;
+}
+
+int msm_dp_aux_usb4_set_fec_ready(struct drm_dp_aux *msm_dp_aux, bool ready)
+{
+	struct msm_dp_aux_private *aux =
+		container_of(msm_dp_aux, struct msm_dp_aux_private, msm_dp_aux);
+	int ret = -EOPNOTSUPP;
+
+	mutex_lock(&aux->mutex);
+	if (aux->external_aux && aux->usb4_ops && aux->usb4_ops->set_fec_ready)
+		ret = aux->usb4_ops->set_fec_ready(aux->usb4_data, ready);
+	mutex_unlock(&aux->mutex);
+	return ret;
+}
+
+void msm_dp_aux_usb4_unconfigure_link(struct drm_dp_aux *msm_dp_aux)
+{
+	struct msm_dp_aux_private *aux =
+		container_of(msm_dp_aux, struct msm_dp_aux_private, msm_dp_aux);
+
+	mutex_lock(&aux->mutex);
+	if (aux->external_aux && aux->usb4_ops && aux->usb4_ops->unconfigure_link)
+		aux->usb4_ops->unconfigure_link(aux->usb4_data);
+	mutex_unlock(&aux->mutex);
+}
+
+void msm_dp_aux_usb4_set_hpd(struct drm_dp_aux *msm_dp_aux, bool connected)
+{
+	struct msm_dp_aux_private *aux =
+		container_of(msm_dp_aux, struct msm_dp_aux_private, msm_dp_aux);
+
+	mutex_lock(&aux->mutex);
+	aux->external_connected = connected;
+	mutex_unlock(&aux->mutex);
 }

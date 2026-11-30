@@ -8,15 +8,36 @@
 
 #include <drm/drm_modes.h>
 #include <drm/msm_drm.h>
+#include <drm/display/drm_dsc.h>
 
 #include "dp_aux.h"
 #include "dp_link.h"
 
 struct edid;
 
+/*
+ * Compressed-stream parameters for the DP controller, derived from the
+ * DSC configuration and the link once a mode has been selected.
+ */
+struct msm_dp_dsc_params {
+	u32 pclk_factor;	/* pixels per clock: 2 (wide bus) or 4 */
+	u32 slice_per_pkt;	/* slices per compressed line packet */
+	u32 bytes_per_pkt;	/* compressed bytes per slice per line */
+	u32 eol_byte_num;	/* padding bytes to a 3-byte line boundary */
+	u32 dto_n;		/* data throttle: dto_n of dto_d clocks carry data */
+	u32 dto_d;
+	u32 pclk_per_line;	/* DTO count: data clocks per line minus one */
+	u32 extra_width;	/* extra clocks the interface adds to a line */
+	u32 tgt_bpp;		/* compressed bits per pixel (integer) */
+	u32 compress_ratio;	/* source bpp / target bpp, in percent */
+};
+
 struct msm_dp_display_mode {
 	struct drm_display_mode drm_mode;
 	u32 bpp;
+	bool dsc_en;
+	struct drm_dsc_config dsc;
+	struct msm_dp_dsc_params dsc_params;
 	u32 h_active_low;
 	u32 v_active_low;
 	bool out_fmt_is_yuv_420;
@@ -31,6 +52,11 @@ struct msm_dp_panel {
 	/* dpcd raw data */
 	u8 dpcd[DP_RECEIVER_CAP_SIZE];
 	u8 downstream_ports[DP_MAX_DOWNSTREAM_PORTS];
+	u8 dsc_dpcd[DP_DSC_RECEIVER_CAP_SIZE];
+	u8 fec_dpcd;
+	/* external sink decodes DSC and FEC, the DP prerequisite for DSC */
+	bool dsc_capable;
+	bool fec_capable;
 
 	struct msm_dp_link_info link_info;
 	struct drm_connector *connector;
@@ -60,6 +86,22 @@ void msm_dp_panel_handle_sink_request(struct msm_dp_panel *msm_dp_panel,
 				      const struct drm_edid *drm_edid);
 void msm_dp_panel_tpg_config(struct msm_dp_panel *msm_dp_panel, bool enable);
 
+/* DSC over DP: 8 bpc RGB compressed 3:1, as validated by the vendor driver */
+#define MSM_DP_DSC_SRC_BPP	24
+#define MSM_DP_DSC_TGT_BPP	8
+
+int msm_dp_panel_dsc_prepare(struct msm_dp_panel *msm_dp_panel,
+			     const struct drm_display_mode *mode,
+			     unsigned int min_slices,
+			     struct drm_dsc_config *dsc,
+			     struct msm_dp_dsc_params *params);
+u64 msm_dp_panel_dsc_link_rate_khz(const struct msm_dp_panel *msm_dp_panel,
+				   const struct drm_display_mode *mode,
+				   const struct msm_dp_dsc_params *params);
+void msm_dp_panel_dsc_config(struct msm_dp_panel *msm_dp_panel, bool enable);
+void msm_dp_panel_dsc_link_disable(struct msm_dp_panel *msm_dp_panel);
+void msm_dp_panel_dsc_update_pps(struct msm_dp_panel *msm_dp_panel);
+void msm_dp_panel_stream_off(struct msm_dp_panel *msm_dp_panel);
 void msm_dp_panel_clear_dsc_dto(struct msm_dp_panel *msm_dp_panel);
 
 void msm_dp_panel_enable_vsc_sdp(struct msm_dp_panel *msm_dp_panel, const struct dp_sdp *vsc_sdp);
