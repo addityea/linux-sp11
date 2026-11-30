@@ -339,12 +339,62 @@ err_msm_uninit:
 	return ret;
 }
 
+/*
+ * The USB4 provider cold-stops for system sleep. Save and stop modesetting
+ * before it disconnects, then restore only after its post-sleep reprobe.
+ * Calls are serialized by the system-sleep notifier chain. The ordinary
+ * device callbacks must neither overwrite this state nor resume it early.
+ */
+bool msm_kms_usb4_sleep_blocked(struct msm_kms *kms)
+{
+	return READ_ONCE(kms->usb4_sleep_owned) &&
+	       READ_ONCE(kms->usb4_sleep_task) != current;
+}
+
+int msm_kms_usb4_sleep_prepare(struct drm_device *ddev)
+{
+	struct msm_drm_private *priv = ddev->dev_private;
+	int ret;
+
+	if (!priv || !priv->kms)
+		return -ENODEV;
+	if (priv->kms->usb4_sleep_owned || ddev->mode_config.suspend_state)
+		return -EBUSY;
+	/* Block new commits while taking the snapshot, including from a desktop
+	 * that was not frozen by the caller of suspend. Our own atomic helper
+	 * calls remain allowed; pre-existing commits are drained by DRM.
+	 */
+	WRITE_ONCE(priv->kms->usb4_sleep_task, current);
+	WRITE_ONCE(priv->kms->usb4_sleep_owned, true);
+	ret = drm_mode_config_helper_suspend(ddev);
+	if (ret)
+		WRITE_ONCE(priv->kms->usb4_sleep_owned, false);
+	WRITE_ONCE(priv->kms->usb4_sleep_task, NULL);
+	return ret;
+}
+
+int msm_kms_usb4_sleep_complete(struct drm_device *ddev)
+{
+	struct msm_drm_private *priv = ddev->dev_private;
+	int ret;
+
+	if (!priv || !priv->kms || !priv->kms->usb4_sleep_owned)
+		return 0;
+	WRITE_ONCE(priv->kms->usb4_sleep_task, current);
+	ret = drm_mode_config_helper_resume(ddev);
+	WRITE_ONCE(priv->kms->usb4_sleep_owned, false);
+	WRITE_ONCE(priv->kms->usb4_sleep_task, NULL);
+	return ret;
+}
+
 int msm_kms_pm_prepare(struct device *dev)
 {
 	struct msm_drm_private *priv = dev_get_drvdata(dev);
 	struct drm_device *ddev = priv ? priv->dev : NULL;
 
 	if (!priv || !priv->kms)
+		return 0;
+	if (priv->kms->usb4_sleep_owned)
 		return 0;
 
 	return drm_mode_config_helper_suspend(ddev);
@@ -356,6 +406,8 @@ void msm_kms_pm_complete(struct device *dev)
 	struct drm_device *ddev = priv ? priv->dev : NULL;
 
 	if (!priv || !priv->kms)
+		return;
+	if (priv->kms->usb4_sleep_owned)
 		return;
 
 	drm_mode_config_helper_resume(ddev);

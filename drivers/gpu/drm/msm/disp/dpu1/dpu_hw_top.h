@@ -156,6 +156,9 @@ struct dpu_hw_mdp {
 	struct dpu_hw_mdp_ops ops;
 };
 
+/* Caller must hold the DPU runtime-PM reference; Glymur DP0 only. */
+void dpu_hw_setup_usb4_dp_route(struct dpu_hw_mdp *mdp, u32 resource);
+
 struct dpu_hw_mdp *dpu_hw_mdptop_init(struct drm_device *dev,
 				      const struct dpu_mdp_cfg *cfg,
 				      void __iomem *addr,
