@@ -1835,14 +1835,22 @@ static int a6xx_gmu_rpmh_dep_votes_init(struct device *dev, u32 *votes,
 		}
 
 		if (j == count) {
-			DRM_DEV_ERROR(dev,
-				      "Mx Level %u not found in the RPMh list\n",
-				      level);
-			DRM_DEV_ERROR(dev, "Available levels:\n");
+			/*
+			 * The GPU arc level can exceed the highest MX corner
+			 * offered by the firmware command DB (observed on
+			 * X1E80100: level 432 vs max corner 416). Clamp to
+			 * the highest non-zero MX vote instead of failing
+			 * the entire dependency-vote table. Backport of
+			 * upstream 86f80884fb7f ("drm/msm/a6xx: Clamp MX
+			 * dependency vote") adapted to the pre-refactor
+			 * loop in this tree.
+			 */
 			for (j = 0; j < count; j++)
-				DRM_DEV_ERROR(dev, "  %u\n", mx[j]);
-
-			return -EINVAL;
+				if (mx[j] > mx[index])
+					index = j;
+			DRM_DEV_INFO_ONCE(dev,
+					  "Mx Level %u clamped to highest corner %u\n",
+					  level, mx[index]);
 		}
 
 		/* Construct the vote */
