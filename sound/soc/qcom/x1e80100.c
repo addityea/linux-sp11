@@ -3,7 +3,6 @@
 
 #include <dt-bindings/sound/qcom,q6afe.h>
 #include <linux/module.h>
-#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/soundwire/sdw.h>
 #include <sound/pcm.h>
@@ -39,38 +38,28 @@ static int x1e80100_snd_init(struct snd_soc_pcm_runtime *rtd)
 		/*
 		 * Set limit of -3 dB on Digital Volume and 0 dB on PA Volume
 		 * to reduce the risk of speaker damage until we have active
-		 * speaker protection in place. The Surface Pro 11 has that
-		 * protection (2S detection, 4-ohm OCP/PBR profile, fault
-		 * recovery), so it caps digital at 0 dB (84), the value the
-		 * upstream UCM sequences for the WSA macro request, and
-		 * leaves the PA ladder uncapped; see the block below.
-		 */
-		if (of_machine_is_compatible("microsoft,denali")) {
-			/*
-			 * No PA Volume cap on the Surface Pro 11. Speaker
-			 * protection is live there: the wsa884x amplifiers
-			 * detect their 2S supply strap and load the 4-ohm
-			 * OCP/PBR profile, with latched PA fault recovery.
-			 * The author and reviewer of the upstream limiting
-			 * series both asked for this cap to go once
-			 * protection existed, and it was removed on this
-			 * machine in 2026-08 for exactly that reason. The
-			 * amplifier operating point is staging owned by UCM,
-			 * which needs the full 0..31 ladder; a hard cap here
-			 * silently clamps it. Digital stays at 0 dB (84),
-			 * the value the upstream WSA macro init sequence
-			 * requests.
-			 */
-			digital_max = 84;
-			snd_soc_limit_volume(card, "WSA WSA_RX0 Digital Volume", digital_max);
-			snd_soc_limit_volume(card, "WSA WSA_RX1 Digital Volume", digital_max);
-			snd_soc_limit_volume(card, "WSA2 WSA_RX0 Digital Volume", digital_max);
-			snd_soc_limit_volume(card, "WSA2 WSA_RX1 Digital Volume", digital_max);
-			break;
-		}
-		/*
-		 * Other X1E80100 machines keep the upstream limits: -3 dB
-		 * digital and 0 dB PA until their protection is proven.
+		 * speaker protection in place.
+		 *
+		 * The Surface Pro 11 previously got a louder, uncapped
+		 * ceiling here (digital 84 / PA up to 18 via UCM) on the
+		 * strength of its 2S/4-ohm protection profile. On real
+		 * hardware that staging point sounds harsh/distorted and
+		 * measurably reproduces the amp protection FSM fault that
+		 * needed separate recovery patches (wsa884x fault-recovery
+		 * series). A from-scratch Fedora/Linaro build of this same
+		 * machine driver, with no SP11-specific protection profile
+		 * at all, intentionally keeps PA Volume at a fixed 6
+		 * (the original mainline ceiling, not UCM's requested 12)
+		 * specifically because it sounds better and because the
+		 * protection FSM is never provoked at that gain
+		 * (sp11-ucm-SP11-SpeakerSeq.conf: "Fedora's topology has no
+		 * speaker protection ... PA Volume 6, mainline's limit,
+		 * instead of 12"). Match that on real hardware: the Surface
+		 * Pro 11 no longer gets a louder special case and falls
+		 * through to the same conservative limits as every other
+		 * X1E80100 machine below. HYPOTHESIS, not yet re-verified
+		 * on this tablet after the switch back from arch1-31; see
+		 * JOURNAL.md 2026-12-14.
 		 */
 		digital_max = 81;
 		pa_max = 6;
