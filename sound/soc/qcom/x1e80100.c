@@ -30,7 +30,6 @@ static int x1e80100_snd_init(struct snd_soc_pcm_runtime *rtd)
 	struct snd_soc_card *card = rtd->card;
 	struct snd_soc_jack *dp_jack = NULL;
 	int dp_pcm_id = 0;
-	int digital_max, pa_max;
 
 	switch (cpu_dai->id) {
 	case WSA_CODEC_DMA_RX_0:
@@ -39,40 +38,17 @@ static int x1e80100_snd_init(struct snd_soc_pcm_runtime *rtd)
 		 * Set limit of -3 dB on Digital Volume and 0 dB on PA Volume
 		 * to reduce the risk of speaker damage until we have active
 		 * speaker protection in place.
-		 *
-		 * The Surface Pro 11 previously got a louder, uncapped
-		 * ceiling here (digital 84 / PA up to 18 via UCM) on the
-		 * strength of its 2S/4-ohm protection profile. On real
-		 * hardware that staging point sounds harsh/distorted and
-		 * measurably reproduces the amp protection FSM fault that
-		 * needed separate recovery patches (wsa884x fault-recovery
-		 * series). A from-scratch Fedora/Linaro build of this same
-		 * machine driver, with no SP11-specific protection profile
-		 * at all, intentionally keeps PA Volume at a fixed 6
-		 * (the original mainline ceiling, not UCM's requested 12)
-		 * specifically because it sounds better and because the
-		 * protection FSM is never provoked at that gain
-		 * (sp11-ucm-SP11-SpeakerSeq.conf: "Fedora's topology has no
-		 * speaker protection ... PA Volume 6, mainline's limit,
-		 * instead of 12"). Match that on real hardware: the Surface
-		 * Pro 11 no longer gets a louder special case and falls
-		 * through to the same conservative limits as every other
-		 * X1E80100 machine below. HYPOTHESIS, not yet re-verified
-		 * on this tablet after the switch back from arch1-31; see
-		 * JOURNAL.md 2026-12-14.
 		 */
-		digital_max = 81;
-		pa_max = 6;
-		snd_soc_limit_volume(card, "WSA WSA_RX0 Digital Volume", digital_max);
-		snd_soc_limit_volume(card, "WSA WSA_RX1 Digital Volume", digital_max);
-		snd_soc_limit_volume(card, "WSA2 WSA_RX0 Digital Volume", digital_max);
-		snd_soc_limit_volume(card, "WSA2 WSA_RX1 Digital Volume", digital_max);
-		snd_soc_limit_volume(card, "SpkrLeft PA Volume", pa_max);
-		snd_soc_limit_volume(card, "SpkrRight PA Volume", pa_max);
-		snd_soc_limit_volume(card, "WooferLeft PA Volume", pa_max);
-		snd_soc_limit_volume(card, "TweeterLeft PA Volume", pa_max);
-		snd_soc_limit_volume(card, "WooferRight PA Volume", pa_max);
-		snd_soc_limit_volume(card, "TweeterRight PA Volume", pa_max);
+		snd_soc_limit_volume(card, "WSA WSA_RX0 Digital Volume", 81);
+		snd_soc_limit_volume(card, "WSA WSA_RX1 Digital Volume", 81);
+		snd_soc_limit_volume(card, "WSA2 WSA_RX0 Digital Volume", 81);
+		snd_soc_limit_volume(card, "WSA2 WSA_RX1 Digital Volume", 81);
+		snd_soc_limit_volume(card, "SpkrLeft PA Volume", 6);
+		snd_soc_limit_volume(card, "SpkrRight PA Volume", 6);
+		snd_soc_limit_volume(card, "WooferLeft PA Volume", 6);
+		snd_soc_limit_volume(card, "TweeterLeft PA Volume", 6);
+		snd_soc_limit_volume(card, "WooferRight PA Volume", 6);
+		snd_soc_limit_volume(card, "TweeterRight PA Volume", 6);
 		break;
 	case DISPLAY_PORT_RX_0:
 		dp_pcm_id = 0;
