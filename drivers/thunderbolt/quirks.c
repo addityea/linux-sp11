@@ -60,6 +60,12 @@ struct tb_quirk {
 	void (*hook)(struct tb_switch *sw);
 };
 
+static void quirk_no_retimer_scan(struct tb_switch *sw)
+{
+	sw->quirks |= QUIRK_NO_RETIMER_SCAN;
+	tb_sw_dbg(sw, "not scanning for retimers\n");
+}
+
 static const struct tb_quirk tb_quirks[] = {
 	/* Dell WD19TB supports self-authentication on unplug */
 	{ 0x0000, 0x0000, 0x00d4, 0xb070, quirk_force_power_link },
@@ -117,6 +123,15 @@ static const struct tb_quirk tb_quirks[] = {
 	{ 0x0438, 0x0209, 0x0000, 0x0000, quirk_clx_disable },
 	{ 0x0438, 0x020a, 0x0000, 0x0000, quirk_clx_disable },
 	{ 0x0438, 0x020b, 0x0000, 0x0000, quirk_clx_disable },
+	/*
+	 * Qualcomm X1E80100 host router. About 0.11 s after the retimer scan
+	 * starts on a lane adapter whose link has just come up, the router
+	 * fails the sideband operation in flight, and 50 ms later reports
+	 * both lane adapters unplugged; the device router is lost and found
+	 * again, sometimes several times. The on-board retimers are run by
+	 * their own Type-C driver and offer no NVM here, so nothing is lost.
+	 */
+	{ 0x05c6, 0x0938, 0x0000, 0x0000, quirk_no_retimer_scan },
 };
 
 /**

@@ -25,7 +25,9 @@
 /* Disable CLx if not supported */
 #define QUIRK_NO_CLX					BIT(1)
 /* Need to keep power on while USB4 port is in redrive mode */
-#define QUIRK_KEEP_POWER_IN_DP_REDRIVE			BIT(2)
+#define QUIRK_KEEP_POWER_IN_DP_REDRIVE		BIT(2)
+/* Sideband traffic of the retimer scan drops the link of a new router */
+#define QUIRK_NO_RETIMER_SCAN			BIT(3)
 
 /**
  * struct tb_nvm - Structure holding NVM information

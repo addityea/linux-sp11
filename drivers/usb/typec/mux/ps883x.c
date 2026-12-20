@@ -94,17 +94,26 @@ static bool ps883x_should_disable_usb4(void)
 {
 	const char * const *compat;
 	static const struct of_device_id hr_matches[] = {
+		{ .compatible = "qcom,x1e80100-usb4" },
 		{ .compatible = "qcom,usb4-hr" },
 		{ },
 	};
+	struct device_node *hr;
 
 	/*
-	 * [sp11] A described USB4 host router means this machine carries the
-	 * platform support the quirk waits for; allow USB4 altmode then even
-	 * though the SoC is still listed below.
+	 * [sp11] An *available* USB4 host router node means this machine
+	 * carries the platform support the quirk waits for; allow USB4
+	 * altmode then even though the SoC is still listed below. A board
+	 * that describes the router but keeps it disabled stays refused.
 	 */
-	if (of_find_matching_node(NULL, hr_matches))
-		return false;
+	hr = of_find_matching_node_and_match(NULL, hr_matches, NULL);
+	if (hr) {
+		bool available = of_device_is_available(hr);
+
+		of_node_put(hr);
+		if (available)
+			return false;
+	}
 
 	for (compat = ps883x_disable_usb4_compats; *compat; compat++) {
 		if (of_machine_is_compatible(*compat))
