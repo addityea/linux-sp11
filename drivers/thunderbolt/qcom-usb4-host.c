@@ -679,7 +679,16 @@ static int qcom_usb4_host_get_resources(struct qcom_usb4_host *host)
 	host->phy_reset = devm_reset_control_get_exclusive(dev, "phy");
 	if (IS_ERR(host->phy_reset))
 		return dev_err_probe(dev, PTR_ERR(host->phy_reset), "phy reset\n");
-	host->dp_reset = devm_reset_control_get_exclusive(dev, "dp");
+	/*
+	 * QMP combo (phy-qcom-qmp-combo, "common" reset on usb_1_ss0_qmpphy)
+	 * is the mainline owner of GCC_USB4_0_DP0_PHY_PRIM_BCR. Claiming it
+	 * here exclusively probes -EBUSY and starves the whole altmode/DP
+	 * probe chain (black screen). Keep it optional: qcom_usb4 must never
+	 * grab it while QMP is up; the cold-start DP toggle is covered by
+	 * QMP's own power-on bulk assert+deassert, which runs when startup
+	 * ops call phy_init()/phy_set_mode(USB4) on the shared pipe.
+	 */
+	host->dp_reset = devm_reset_control_get_optional_exclusive(dev, "dp");
 	if (IS_ERR(host->dp_reset))
 		return dev_err_probe(dev, PTR_ERR(host->dp_reset), "dp reset\n");
 

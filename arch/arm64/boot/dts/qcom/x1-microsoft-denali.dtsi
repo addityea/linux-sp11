@@ -2004,9 +2004,8 @@
 		assigned-clock-rates = <355333500>, <250000000>;
 
 		resets = <&gcc GCC_USB4_0_BCR>,
-			 <&gcc GCC_USB4PHY_PHY_PRIM_BCR>,
-			 <&gcc GCC_USB4_0_DP0_PHY_PRIM_BCR>;
-		reset-names = "router", "phy", "dp";
+			 <&gcc GCC_USB4PHY_PHY_PRIM_BCR>;
+		reset-names = "router", "phy";
 
 		power-domains = <&gcc GCC_USB4_0_GDSC>;
 		required-opps = <&rpmhpd_opp_nom>;
