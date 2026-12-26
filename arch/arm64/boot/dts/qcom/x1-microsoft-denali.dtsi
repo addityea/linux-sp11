@@ -2014,7 +2014,7 @@
 				 &mc_virt SLAVE_EBI1 QCOM_ICC_TAG_ALWAYS>,
 				<&gem_noc MASTER_APPSS_PROC QCOM_ICC_TAG_ACTIVE_ONLY
 				 &config_noc SLAVE_USB4_0 QCOM_ICC_TAG_ACTIVE_ONLY>;
-		interconnect-names = "usb4-ddr", "apps-usb";
+		interconnect-names = "usb4-ddr", "apps-usb4";
 
 		iommus = <&apps_smmu 0x1440 0x0>;
 
