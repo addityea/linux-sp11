@@ -1057,7 +1057,7 @@ static int msm_dp_display_set_mode(struct msm_dp *msm_dp_display,
 	 * (Glymur hunk interaction: c0d675267dade + 36091b38f9c6a deadlocked
 	 * every eDP modeset on denali.)
 	 */
-	if (!msm_dp_display->panel->video_test) {
+	if (!dp->panel->video_test) {
 		struct msm_dp_display_mode *dp_mode = &msm_dp_panel->msm_dp_mode;
 		bool dsc_en = false;
 
